@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -108,7 +109,7 @@ namespace RouterPilot.Services
 
             if (response.RequiresNewToken)
             {
-                InvalidateAdminToken();
+                await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
 
                 token =
                     await GetAdminTokenAsync(cancellationToken);
@@ -205,7 +206,7 @@ namespace RouterPilot.Services
 
             if (response.RequiresNewToken)
             {
-                InvalidateAdminToken();
+                await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
 
                 token =
                     await GetAdminTokenAsync();
@@ -382,9 +383,7 @@ namespace RouterPilot.Services
                     alreadyRetried: false))
             {
                 Debug.WriteLine("AdGuard transport failed; invalidating authentication and retrying once.");
-                InvalidateAdminToken();
-                if (_adGuardAuthentication.UseRouterCredentials)
-                    _sessionService.InvalidateSession();
+                await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
                 string freshToken = await GetAdminTokenAsync();
                 return await SendAdGuardRequestAsync(
                     method, relativeUrl, freshToken, json, timeout, noCache, cancellationToken);
@@ -719,6 +718,41 @@ namespace RouterPilot.Services
             return result;
         }
 
+        /// <summary>
+        /// Reads AdGuard's current effective filtering decision for a host/client pair.
+        /// This is deliberately separate from historical query-log results.
+        /// A null result means the installed API did not provide a decision we can safely act on.
+        /// </summary>
+        public async Task<(bool? IsBlocked, string Reason)> CheckHostFilteringAsync(
+            string domain,
+            string? clientAddress = null,
+            CancellationToken cancellationToken = default)
+        {
+            string query = "filtering/check_host?name=" + Uri.EscapeDataString(domain);
+            if (!string.IsNullOrWhiteSpace(clientAddress))
+                query += "&client=" + Uri.EscapeDataString(clientAddress);
+
+            JsonElement result = await GetControlJsonAsync(query);
+            cancellationToken.ThrowIfCancellationRequested();
+            string reason = GetString(result, "reason");
+            if (reason.StartsWith("NotFiltered", StringComparison.OrdinalIgnoreCase))
+                return (false, reason);
+
+            if (reason.Equals("FilteredBlackList", StringComparison.OrdinalIgnoreCase) ||
+                reason.Equals("FilteredRule", StringComparison.OrdinalIgnoreCase))
+                return (true, reason);
+
+            if (reason.Equals("FilteredSafeBrowsing", StringComparison.OrdinalIgnoreCase) ||
+                reason.Equals("FilteredParental", StringComparison.OrdinalIgnoreCase) ||
+                reason.Equals("FilteredSafeSearch", StringComparison.OrdinalIgnoreCase) ||
+                reason.Equals("FilteredBlockedService", StringComparison.OrdinalIgnoreCase))
+                return (true, reason);
+
+            // Safe Browsing, parental controls, blocked services and unknown reasons
+            // are not represented as an actionable custom-rule toggle.
+            return (null, reason.Length == 0 ? "AdGuard did not report a policy reason." : reason);
+        }
+
         public Task SetCustomFilteringRulesAsync(IEnumerable<string> rules) => SendControlJsonAsync(HttpMethod.Post, "filtering/set_rules", JsonSerializer.Serialize(new { rules = rules.ToArray() }));
 
         public async Task<List<AdGuardBlocklist>> GetBlocklistsAsync()
@@ -830,7 +864,7 @@ namespace RouterPilot.Services
             AdGuardControlResponse response = await RequestAdGuardControlAsync(method, endpoint, token, json);
             if (response.RequiresNewToken)
             {
-                InvalidateAdminToken();
+                await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
                 token = await GetAdminTokenAsync();
                 response = await RequestAdGuardControlAsync(method, endpoint, token, json);
             }
@@ -994,7 +1028,7 @@ namespace RouterPilot.Services
                         "AdGuard Home authentication was rejected. " +
                         "Refreshing it once before retrying.");
 
-                    InvalidateAdminToken();
+                    await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
 
                     token =
                         await GetAdminTokenAsync(cancellationToken);
@@ -1072,7 +1106,7 @@ namespace RouterPilot.Services
 
                 if (clientsResponse.RequiresNewToken)
                 {
-                    InvalidateAdminToken();
+                    await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
 
                     token =
                         await GetAdminTokenAsync();
@@ -1100,7 +1134,7 @@ namespace RouterPilot.Services
 
                 if (queryLogResponse.RequiresNewToken)
                 {
-                    InvalidateAdminToken();
+                    await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
 
                     token =
                         await GetAdminTokenAsync();
@@ -1165,7 +1199,7 @@ namespace RouterPilot.Services
 
                 if (statsResponse.RequiresNewToken)
                 {
-                    InvalidateAdminToken();
+                    await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
                     token =
                         await GetAdminTokenAsync();
 
@@ -1523,7 +1557,7 @@ namespace RouterPilot.Services
 
                 if (response.RequiresNewToken)
                 {
-                    InvalidateAdminToken();
+                    await InvalidateAdminTokenAsync(token).ConfigureAwait(false);
 
                     token =
                         await GetAdminTokenAsync(cancellationToken);
@@ -1757,6 +1791,36 @@ namespace RouterPilot.Services
                     GetClientStringProperty(
                         item,
                         "reason");
+                string queryType = GetNestedStringProperty(item, "question", "type");
+                if (string.IsNullOrWhiteSpace(queryType) &&
+                    item.TryGetProperty("question", out JsonElement queryQuestion) &&
+                    queryQuestion.ValueKind == JsonValueKind.Object &&
+                    queryQuestion.TryGetProperty("type", out JsonElement queryTypeValue) &&
+                    queryTypeValue.ValueKind == JsonValueKind.Number)
+                {
+                    queryType = queryTypeValue.GetRawText();
+                }
+
+                string matchingRule = string.Empty;
+                if (item.TryGetProperty("rules", out JsonElement rules) &&
+                    rules.ValueKind == JsonValueKind.Array && rules.GetArrayLength() > 0 &&
+                    rules[0].ValueKind == JsonValueKind.Object)
+                {
+                    matchingRule = GetClientStringProperty(rules[0], "text");
+                }
+
+                string filterId = string.Empty;
+                if (item.TryGetProperty("filter_id", out JsonElement filterIdValue))
+                {
+                    filterId = filterIdValue.ValueKind == JsonValueKind.String
+                        ? filterIdValue.GetString()?.Trim() ?? string.Empty
+                        : filterIdValue.ValueKind == JsonValueKind.Number
+                            ? filterIdValue.GetRawText()
+                            : string.Empty;
+                }
+
+                double? processingMilliseconds = ParseQueryProcessingMilliseconds(
+                    GetClientStringProperty(item, "elapsed"));
 
                 entries.Add(
                     new QueryLogEntry
@@ -1784,6 +1848,13 @@ namespace RouterPilot.Services
                                 ? "-"
                                 : domain,
 
+                        Reason = reason,
+                        MatchingRule = matchingRule,
+                        FilterId = filterId,
+                        QueryType = queryType,
+                        Upstream = GetClientStringProperty(item, "upstream"),
+                        ProcessingMilliseconds = processingMilliseconds,
+
                         IsBlocked =
                             IsBlockedQueryReason(
                                 reason)
@@ -1795,6 +1866,20 @@ namespace RouterPilot.Services
                 entries.Count);
 
             return entries;
+        }
+
+        private static double? ParseQueryProcessingMilliseconds(string elapsed)
+        {
+            if (string.IsNullOrWhiteSpace(elapsed)) return null;
+
+            string value = elapsed.Trim();
+            if (value.EndsWith("s", StringComparison.OrdinalIgnoreCase))
+                value = value[..^1];
+
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) &&
+                   double.IsFinite(seconds) && seconds >= 0
+                ? seconds * 1000d
+                : null;
         }
 
         private static string GetQueryDomain(
@@ -2335,10 +2420,10 @@ namespace RouterPilot.Services
         private async Task<string>
             GetAdminTokenAsync(CancellationToken cancellationToken = default)
         {
-            if (!string.IsNullOrWhiteSpace(
-                    _adminToken))
+            string? cachedToken = _adminToken.Current;
+            if (!string.IsNullOrWhiteSpace(cachedToken))
             {
-                return _adminToken;
+                return cachedToken;
             }
 
             await _tokenLock.WaitAsync(cancellationToken);
@@ -2351,10 +2436,10 @@ namespace RouterPilot.Services
                     throw new AdGuardDedicatedCredentialsTransportException();
                 }
 
-                if (!string.IsNullOrWhiteSpace(
-                        _adminToken))
+                cachedToken = _adminToken.Current;
+                if (!string.IsNullOrWhiteSpace(cachedToken))
                 {
-                    return _adminToken;
+                    return cachedToken;
                 }
 
                 string token;
@@ -2374,7 +2459,11 @@ namespace RouterPilot.Services
                         _adGuardAuthentication.Username,
                         _adGuardAuthentication.Password,
                         cancellationToken).ConfigureAwait(false);
-                    token = "native-session";
+                    // This value is an internal request-generation marker,
+                    // not a credential. Native AdGuard auth uses the cookie
+                    // container, so a unique marker lets late 401 responses
+                    // be distinguished from a newly authenticated session.
+                    token = "native-session:" + Guid.NewGuid().ToString("N");
                 }
 
                 if (string.IsNullOrWhiteSpace(
@@ -2384,8 +2473,7 @@ namespace RouterPilot.Services
                         "AdGuard Home authentication returned no session.");
                 }
 
-                _adminToken =
-                    token;
+                _adminToken.Set(token);
 
                 Debug.WriteLine(_adGuardAuthentication.UseRouterCredentials
                     ? "GL.iNet Admin-Token obtained successfully."
@@ -2399,19 +2487,31 @@ namespace RouterPilot.Services
             }
         }
 
-        private void InvalidateAdminToken()
+        private async Task InvalidateAdminTokenAsync(string rejectedToken)
         {
-            _adminToken =
-                null;
-
-            if (!_adGuardAuthentication.UseRouterCredentials)
+            await _tokenLock.WaitAsync().ConfigureAwait(false);
+            try
             {
-                lock (_adGuardCookieLock)
+                if (!_adminToken.TryInvalidate(rejectedToken))
+                    return;
+
+                if (_adGuardAuthentication.UseRouterCredentials)
                 {
-                    _adGuardCookies.SetCookies(
-                        _adGuardBaseUri,
-                        "session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/");
+                    _sessionService.InvalidateSession();
                 }
+                else
+                {
+                    lock (_adGuardCookieLock)
+                    {
+                        _adGuardCookies.SetCookies(
+                            _adGuardBaseUri,
+                            "session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/");
+                    }
+                }
+            }
+            finally
+            {
+                _tokenLock.Release();
             }
         }
 

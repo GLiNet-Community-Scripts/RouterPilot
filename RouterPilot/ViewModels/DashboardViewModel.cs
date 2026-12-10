@@ -12,18 +12,32 @@ using RouterPilot.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
 using LiveChartsCore;
 using LiveChartsCore.Kernel;
+using LiveChartsCore.Painting;
 using LiveChartsCore.SkiaSharpView;
+using LiveChartsCore.SkiaSharpView.Painting;
+using SkiaSharp;
 
 namespace RouterPilot.ViewModels
 {
     public partial class DashboardViewModel : ObservableObject
     {
         private readonly IClientDisplayNameService _displayNames;
+        private readonly ClientInventoryState? _clientInventory;
+        private readonly IActiveRouterContext? _activeRouter;
         private const int TrafficHistoryCapacity = 60;
         private const int HealthHistoryCapacity = 60;
         private const int TrafficSampleIntervalSeconds = 2;
         private const int QueryHistoryCapacity = 120;
         private string _queryHistoryTimeUnits = "hours";
+        private readonly ObservableCollection<WifiSignalMapPoint> _wifiSignalMapPoints = new();
+        private readonly ObservableCollection<double> _wifi24Distribution = [0];
+        private readonly ObservableCollection<double> _wifi5Distribution = [0];
+        private readonly ObservableCollection<double> _wifi6Distribution = [0];
+        private readonly ObservableCollection<double> _wifiUnknownDistribution = [0];
+        private readonly PieSeries<double> _wifi24BandSeries;
+        private readonly PieSeries<double> _wifi5BandSeries;
+        private readonly PieSeries<double> _wifi6BandSeries;
+        private readonly PieSeries<double> _wifiUnknownBandSeries;
 
         //
         // Router
@@ -31,6 +45,9 @@ namespace RouterPilot.ViewModels
 
         [ObservableProperty]
         private bool routerConnected;
+
+        [ObservableProperty]
+        private bool headerRouterConnecting;
 
         [ObservableProperty]
         private NetworkHealthSnapshot networkHealth = NetworkHealthSnapshot.Loading;
@@ -111,6 +128,12 @@ namespace RouterPilot.ViewModels
 
         public string NetworkHealthViewColour =>
             RouterPilotStatusPresentation.Colour(NetworkHealthView.OverallSeverity);
+
+        public IReadOnlyList<NetworkHealthCoreCondition> OverviewCoreConditions =>
+            NetworkHealthViewProjection.CreateCoreConditions(NetworkHealthView);
+
+        [ObservableProperty]
+        private OverviewCurrentDeviceSnapshot currentDeviceSnapshot = OverviewCurrentDeviceSnapshot.Waiting;
 
         public string NetworkHealthColour => RouterPilotStatusPresentation.Colour(NetworkHealth.OverallState switch
         {
@@ -334,8 +357,7 @@ namespace RouterPilot.ViewModels
             StoragePercentage,
             FirmwareUpdateAvailable,
             FirmwareUpdateStatus,
-            FirmwareLatestVersion,
-            Latency));
+            FirmwareLatestVersion));
 
         [ObservableProperty]
         private bool includeAdGuardHomeInRouterHealth;
@@ -351,10 +373,6 @@ namespace RouterPilot.ViewModels
 
         public string RouterHealthAttentionText => string.Join(Environment.NewLine, RouterHealthAttentionReasons.Select(reason => $"• {reason}"));
         public string RouterHealthHealthyText => string.Join(Environment.NewLine, RouterHealthHealthyConditions.Select(condition => $"• {condition}"));
-
-        public string InternetQualityState => CurrentHealthProjection.InternetQualityState;
-        public string InternetQualityDetail => CurrentHealthProjection.InternetQualityDetail;
-        public string InternetQualityColour => CurrentHealthProjection.InternetQualityColour;
 
         public string RouterLastRebootEstimate
         {
@@ -395,11 +413,11 @@ namespace RouterPilot.ViewModels
 
         public string CpuHealthColour =>
             CpuPercentage >= 90
-                ? "#C62828"
+                ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Error)
                 : CpuPercentage >= 70
-                    ? "#B26A00"
+                    ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Pending)
                     : CpuPercentage > 0
-                        ? "#16803C"
+                        ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Active)
                         : RouterPilotStatusPresentation.Colour(
                             CpuUtilisationPending
                                 ? RouterPilotStatus.Pending
@@ -422,12 +440,12 @@ namespace RouterPilot.ViewModels
 
         public string MemoryHealthColour =>
             MemoryPercentage >= 90
-                ? "#C62828"
+                ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Error)
                 : MemoryPercentage >= 75
-                    ? "#B26A00"
+                    ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Pending)
                     : MemoryPercentage > 0
-                        ? "#16803C"
-                        : "#687386";
+                        ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Active)
+                        : RouterPilotStatusPresentation.Colour(RouterPilotStatus.NotAvailable);
 
         public string StorageHealthText =>
             StoragePercentage >= 90
@@ -440,12 +458,12 @@ namespace RouterPilot.ViewModels
 
         public string StorageHealthColour =>
             StoragePercentage >= 90
-                ? "#C62828"
+                ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Error)
                 : StoragePercentage >= 75
-                    ? "#B26A00"
+                    ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Pending)
                     : StoragePercentage > 0
-                        ? "#16803C"
-                        : "#687386";
+                        ? RouterPilotStatusPresentation.Colour(RouterPilotStatus.Active)
+                        : RouterPilotStatusPresentation.Colour(RouterPilotStatus.NotAvailable);
 
         public string StorageTelemetryDisplay => StorageUsage is not (null or "-") ? "Available" : "Unknown";
         public string ExternalStorageDisplay => !ExternalStorageInventoryLoaded
@@ -530,6 +548,27 @@ namespace RouterPilot.ViewModels
         private string adGuardBlockRate = "-";
 
         public double? AdGuardAverageProcessingTimeSeconds { get; private set; }
+        private int _adGuardStatisticsQueries;
+        private int _adGuardStatisticsBlocked;
+        private bool _hasAdGuardStatistics;
+        private bool _hasCompatibleBlockedHistory;
+        private bool? _activitySeriesUsesBlockedHistory;
+        private double _adGuardActivityScaleUpperBound;
+        private StackedColumnSeries<AdGuardTimePoint>? _allowedActivitySeries;
+        private StackedColumnSeries<AdGuardTimePoint>? _blockedActivitySeries;
+        private ColumnSeries<AdGuardTimePoint>? _totalActivitySeries;
+
+        public string AdGuardAverageProcessingMillisecondsDisplay =>
+            AdGuardAverageProcessingTimeSeconds is double seconds && double.IsFinite(seconds) && seconds >= 0
+                ? $"{seconds * 1000d:0.##} ms"
+                : RouterPilotStatusPresentation.NotAvailable;
+        public string AdGuardAllowedQueriesDisplay => _hasAdGuardStatistics
+            ? (_adGuardStatisticsQueries - _adGuardStatisticsBlocked).ToString("N0")
+            : RouterPilotStatusPresentation.NotAvailable;
+        public string AdGuardAllowedPercentageDisplay => _hasAdGuardStatistics && _adGuardStatisticsQueries > 0
+            ? $"{(double)(_adGuardStatisticsQueries - _adGuardStatisticsBlocked) / _adGuardStatisticsQueries * 100d:0.0}% allowed"
+            : RouterPilotStatusPresentation.NotAvailable;
+        public string AdGuardStatisticsPeriodDisplay => "Current AdGuard Home reporting window";
 
         private long? _adGuardPreviousQueries;
         private long? _adGuardPreviousBlocked;
@@ -540,7 +579,17 @@ namespace RouterPilot.ViewModels
         public ObservableCollection<string> AdGuardSessionEvents { get; } = new();
         public string AdGuardSessionQueriesDisplay => _adGuardSessionSamples == 0 ? "—" : _adGuardSessionQueries.ToString("N0");
         public string AdGuardSessionBlockedDisplay => _adGuardSessionSamples == 0 ? "—" : _adGuardSessionBlocked.ToString("N0");
+        public string AdGuardSessionAllowedDisplay => _adGuardSessionSamples == 0 ? "—" : (_adGuardSessionQueries - _adGuardSessionBlocked).ToString("N0");
         public string AdGuardSessionBlockRateDisplay => _adGuardSessionSamples == 0 ? "—" : _adGuardSessionQueries == 0 ? "0.0%" : $"{(double)_adGuardSessionBlocked / _adGuardSessionQueries * 100:0.0}%";
+        public double AdGuardSessionBlockRatePercent => _adGuardSessionSamples == 0 || _adGuardSessionQueries == 0
+            ? 0d
+            : Math.Clamp((double)_adGuardSessionBlocked / _adGuardSessionQueries * 100d, 0d, 100d);
+        public bool HasAdGuardSessionData => IsAdGuardAvailable && _adGuardSessionSamples > 0;
+        public string AdGuardSessionInsight => !HasAdGuardSessionData
+            ? "DNS session data is unavailable until a valid protection observation is received."
+            : _adGuardSessionQueries == 0
+                ? "No DNS requests were observed in this session."
+                : $"{AdGuardSessionBlockRatePercent:0.#}% of observed DNS requests were blocked.";
         public string AdGuardSessionSamplesDisplay => _adGuardSessionSamples.ToString("N0");
         public string AdGuardSessionDurationDisplay => _adGuardSessionStarted is null ? "—" : FormatSessionDuration(DateTime.Now - _adGuardSessionStarted.Value);
         public string AdGuardSessionHistoryDisplay => AdGuardSessionEvents.Count == 0 ? "No Protection state changes observed this session." : string.Join("\n", AdGuardSessionEvents);
@@ -558,9 +607,41 @@ namespace RouterPilot.ViewModels
 
         public ISeries[] QueryHistorySeries { get; }
 
+        // Dedicated series preserve the existing Overview and Analytics line charts.
+        public ISeries[] AdGuardActivitySeries { get; private set; } = [];
+        public Axis[] AdGuardActivityXAxes { get; }
+        public Axis[] AdGuardActivityYAxes { get; }
+        public Paint AdGuardActivityLegendTextPaint { get; private set; } = new SolidColorPaint(SKColors.Black);
+        public Paint AdGuardActivityTooltipTextPaint { get; private set; } = new SolidColorPaint(SKColors.Black);
+        public Paint AdGuardActivityTooltipBackgroundPaint { get; private set; } = new SolidColorPaint(SKColors.White);
+        public bool HasAdGuardQueryHistory => AdGuardQueryHistory.Count > 0;
+        public bool HasAdGuardAggregateStatistics => _hasAdGuardStatistics;
+        public bool HasCompatibleBlockedHistory => _hasCompatibleBlockedHistory;
+        public string AdGuardHistoryLimitationText => !HasAdGuardQueryHistory || _hasCompatibleBlockedHistory
+            ? string.Empty
+            : "AdGuard did not return compatible blocked-history buckets; showing total DNS queries only.";
+        public string AdGuardHistoryPeriodDisplay
+        {
+            get
+            {
+                if (AdGuardQueryHistory.Count == 0)
+                    return "Historical DNS activity unavailable";
+
+                string unit = _queryHistoryTimeUnits.Trim().ToLowerInvariant();
+                DateTime first = AdGuardQueryHistory[0].Timestamp;
+                DateTime last = AdGuardQueryHistory[^1].Timestamp;
+                string range = first.Date == last.Date
+                    ? $"{first:dd MMM HH:mm}–{last:HH:mm}"
+                    : $"{first:dd MMM HH:mm}–{last:dd MMM HH:mm}";
+                return $"{AdGuardQueryHistory.Count:N0} {unit} buckets · {range}";
+            }
+        }
+
         public Axis[] QueryHistoryXAxes { get; }
 
         public Axis[] QueryHistoryYAxes { get; }
+
+        public Axis[] OverviewQueryHistoryYAxes { get; }
 
         public ObservableCollection<AdGuardRankedItem>
             TopClients
@@ -579,6 +660,22 @@ namespace RouterPilot.ViewModels
         {
             get;
         } = new();
+
+        public IReadOnlyList<AdGuardRankedItem> TopBlockedDomainsPreview => TopBlockedDomains.Take(5).ToArray();
+        public IReadOnlyList<AdGuardRankedItem> TopQueriedDomainsPreview => TopQueriedDomains.Take(5).ToArray();
+        public IReadOnlyList<AdGuardRankedItem> TopClientsPreview => TopClients.Take(5).ToArray();
+
+        public bool HasMostBlockedDomain =>
+            IsAdGuardAvailable && TopBlockedDomains.Count > 0;
+
+        public string MostBlockedDomainName =>
+            TopBlockedDomains.FirstOrDefault()?.Name ??
+            RouterPilotStatusPresentation.NotAvailable;
+
+        public string MostBlockedDomainCountDisplay =>
+            TopBlockedDomains.FirstOrDefault() is { } item
+                ? $"{item.Count:N0} blocked"
+                : RouterPilotStatusPresentation.NotAvailable;
 
 
         //
@@ -707,15 +804,25 @@ namespace RouterPilot.ViewModels
         public Axis[] NetworkTrafficXAxes { get; }
 
         public Axis[] NetworkTrafficYAxes { get; }
+        public SolidColorPaint NetworkTrafficLegendTextPaint { get; private set; } = new(SKColor.Parse("#475569"));
 
         private readonly TemperatureDisplayService _temperatureDisplay;
 
         public DashboardViewModel(
             IClientDisplayNameService? displayNames = null,
-            TemperatureDisplayService? temperatureDisplay = null)
+            TemperatureDisplayService? temperatureDisplay = null,
+            ClientInventoryState? clientInventory = null,
+            IActiveRouterContext? activeRouter = null)
         {
             _displayNames = displayNames ?? new PassthroughClientDisplayNameService();
             _displayNames.Changed += (_, _) => RebuildLanClients();
+            _clientInventory = clientInventory;
+            _activeRouter = activeRouter;
+            if (_clientInventory is not null)
+            {
+                _clientInventory.Changed += (_, _) => RefreshCurrentDeviceSnapshot();
+                RefreshCurrentDeviceSnapshot();
+            }
             _temperatureDisplay = temperatureDisplay ?? new TemperatureDisplayService();
             _temperatureDisplay.UnitChanged += (_, _) =>
             {
@@ -761,6 +868,63 @@ namespace RouterPilot.ViewModels
                 }
             };
 
+            OverviewQueryHistoryYAxes = new Axis[]
+            {
+                new Axis { MinLimit = 0 }
+            };
+
+            AdGuardActivityXAxes = new Axis[]
+            {
+                new Axis { MinStep = 1, Labeler = FormatQueryHistoryAxisLabel }
+            };
+            AdGuardActivityYAxes = new Axis[]
+            {
+                new Axis { MinLimit = 0, MinStep = 1, Labeler = FormatQueryCountAxisLabel }
+            };
+            _allowedActivitySeries = new StackedColumnSeries<AdGuardTimePoint>
+            {
+                Name = "Allowed queries",
+                Values = AdGuardQueryHistory,
+                StackGroup = 0,
+                Mapping = (point, index) => new Coordinate(index,
+                    IsCompatibleHistoryPoint(point) ? point.Queries - point.Blocked : double.NaN),
+                XToolTipLabelFormatter = point => point.Model is AdGuardTimePoint model
+                    ? $"Time: {model.FormatTimeLabel(_queryHistoryTimeUnits)}"
+                    : "Time unavailable",
+                YToolTipLabelFormatter = point => point.Model is AdGuardTimePoint model && IsCompatibleHistoryPoint(model)
+                    ? $"Allowed: {model.Queries - model.Blocked:N0}"
+                    : "Allowed count unavailable"
+            };
+            _blockedActivitySeries = new StackedColumnSeries<AdGuardTimePoint>
+            {
+                Name = "Blocked queries",
+                Values = AdGuardQueryHistory,
+                StackGroup = 0,
+                Mapping = (point, index) => new Coordinate(index,
+                    IsCompatibleHistoryPoint(point) ? point.Blocked : double.NaN),
+                XToolTipLabelFormatter = point => point.Model is AdGuardTimePoint model
+                    ? $"Time: {model.FormatTimeLabel(_queryHistoryTimeUnits)}"
+                    : "Time unavailable",
+                YToolTipLabelFormatter = point => point.Model is AdGuardTimePoint model && IsCompatibleHistoryPoint(model)
+                    ? $"Blocked: {model.Blocked:N0}"
+                    : "Blocked count unavailable"
+            };
+            _totalActivitySeries = new ColumnSeries<AdGuardTimePoint>
+            {
+                Name = "DNS queries",
+                Values = AdGuardQueryHistory,
+                Mapping = (point, index) => new Coordinate(index,
+                    point.Queries >= 0 ? point.Queries : double.NaN),
+                XToolTipLabelFormatter = point => point.Model is AdGuardTimePoint model
+                    ? $"Time: {model.FormatTimeLabel(_queryHistoryTimeUnits)}"
+                    : "Time unavailable",
+                YToolTipLabelFormatter = point => point.Model is AdGuardTimePoint model && model.Queries >= 0
+                    ? $"Queries: {model.Queries:N0}"
+                    : "Query count unavailable"
+            };
+            ThemeService.ThemeChanged += DashboardViewModel_ThemeChanged;
+            UpdateAdGuardActivityChartTheme();
+
             NetworkTrafficSeries = new ISeries[]
             {
                 new LineSeries<double>
@@ -783,6 +947,15 @@ namespace RouterPilot.ViewModels
                 }
             };
 
+            WifiSignalMapSeries = [new ScatterSeries<WifiSignalMapPoint> { Name = "Observed devices", Values = _wifiSignalMapPoints, GeometrySize = 14, Mapping = (point, _) => new Coordinate(point.BandPosition, point.SignalDbm), XToolTipLabelFormatter = point => point.Model is WifiSignalMapPoint item ? $"{item.Name} · {item.Band} · {item.Ssid}" : "Observed device", YToolTipLabelFormatter = point => point.Model is WifiSignalMapPoint item ? $"Signal: {item.Signal} ({item.SignalQuality})" : "Signal unavailable" }];
+            WifiSignalMapXAxes = [new Axis { MinLimit = 0.5, MaxLimit = 3.5, MinStep = 1, ForceStepToMin = true, Labeler = value => value switch { 1 => "2.4 GHz", 2 => "5 GHz", 3 => "6 GHz", _ => "Unknown" } }];
+            WifiSignalMapYAxes = [new Axis { Name = "Observed RSSI (dBm)", MinLimit = -90, MaxLimit = -30, MinStep = 10, ForceStepToMin = true, Labeler = value => $"{value:0} dBm" }];
+            _wifi24BandSeries = new PieSeries<double> { Name = "2.4 GHz", Values = _wifi24Distribution, InnerRadius = 55 };
+            _wifi5BandSeries = new PieSeries<double> { Name = "5 GHz", Values = _wifi5Distribution, InnerRadius = 55 };
+            _wifi6BandSeries = new PieSeries<double> { Name = "6 GHz", Values = _wifi6Distribution, InnerRadius = 55 };
+            _wifiUnknownBandSeries = new PieSeries<double> { Name = "Unknown", Values = _wifiUnknownDistribution, InnerRadius = 55 };
+            WifiBandDistributionSeries = [];
+
             NetworkTrafficXAxes = new Axis[]
             {
                 new Axis
@@ -799,10 +972,10 @@ namespace RouterPilot.ViewModels
             {
                 new Axis
                 {
-                    Name = "Mbps",
                     MinLimit = 0
                 }
             };
+            UpdateNetworkTrafficChartTheme();
 
             SparklineXAxes = new Axis[]
             {
@@ -858,10 +1031,16 @@ namespace RouterPilot.ViewModels
         [ObservableProperty]
         private string dataFreshnessColour = RouterPilotStatusPresentation.Colour(RouterPilotStatus.Pending);
 
+        [ObservableProperty]
+        private string dataFreshnessTooltip = "Waiting for subsystem refresh information.";
+
         // Presentation-only: connectivity has not yet been determined by the
         // first established dashboard refresh.
         [ObservableProperty]
         private bool isInitialising = true;
+
+        [ObservableProperty]
+        private bool isDashboardRefreshing;
 
         [ObservableProperty]
         private VpnSummaryState vpnSummary = new();
@@ -879,6 +1058,57 @@ namespace RouterPilot.ViewModels
                     ? RouterPilotStatus.Connected
                     : RouterPilotStatus.Error);
 
+        public string CurrentRouterProfileName
+        {
+            get
+            {
+                try { return _activeRouter?.CurrentProfile.DisplayName ?? string.Empty; }
+                catch (InvalidOperationException) { return string.Empty; }
+            }
+        }
+
+        public bool HasActiveRouterProfile => !string.IsNullOrWhiteSpace(CurrentRouterProfileName);
+
+        public string HeaderRouterDisplayName
+        {
+            get
+            {
+                string model = RouterModel?.Trim() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(model) && model is not ("-" or "Connection Failed" or "Unknown"))
+                    return model.StartsWith("GL-", StringComparison.OrdinalIgnoreCase) ? $"GL.iNet {model}" : model;
+
+                string hostname = Hostname?.Trim() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(hostname) && hostname != "-") return hostname;
+
+                string profileName = CurrentRouterProfileName.Trim();
+                return profileName.Equals("Home", StringComparison.OrdinalIgnoreCase) ||
+                       profileName.Equals("My Router", StringComparison.OrdinalIgnoreCase)
+                    ? string.Empty
+                    : profileName;
+            }
+        }
+
+        public string HeaderRouterConnectionTooltip => !HasActiveRouterProfile
+            ? "No router configured"
+            : HeaderRouterConnecting || IsInitialising
+                ? "Connecting or reconnecting to the router"
+                : RouterConnected ? "Router connected" : "Router disconnected";
+
+        public void NotifyActiveRouterProfileChanged()
+        {
+            OnPropertyChanged(nameof(CurrentRouterProfileName));
+            OnPropertyChanged(nameof(HasActiveRouterProfile));
+            OnPropertyChanged(nameof(HeaderRouterDisplayName));
+            OnPropertyChanged(nameof(HeaderRouterConnectionTooltip));
+        }
+
+        private void NotifyHeaderRouterState()
+        {
+            OnPropertyChanged(nameof(HeaderRouterDisplayName));
+            OnPropertyChanged(nameof(HeaderRouterConnectionTooltip));
+            OnPropertyChanged(nameof(HasActiveRouterProfile));
+        }
+
         public string RouterStatusColour =>
             RouterPilotStatusPresentation.Colour(
                 IsInitialising
@@ -894,6 +1124,7 @@ namespace RouterPilot.ViewModels
             AdGuardMaintenanceState.Failed => RouterPilotStatus.Error,
             _ => AdGuardAvailability switch
             {
+                AdGuardAvailabilityState.Connecting => RouterPilotStatus.Pending,
                 AdGuardAvailabilityState.Available when AdGuardRunning => RouterPilotStatus.Active,
                 AdGuardAvailabilityState.Available or AdGuardAvailabilityState.AuthenticationFailed => RouterPilotStatus.Error,
                 _ => RouterPilotStatus.NotAvailable
@@ -926,6 +1157,7 @@ namespace RouterPilot.ViewModels
 
         public string AdGuardAvailabilityMessage => AdGuardAvailability switch
         {
+            AdGuardAvailabilityState.Connecting => "Connecting to AdGuard Home...",
             AdGuardAvailabilityState.Available => string.Empty,
             AdGuardAvailabilityState.NotConfigured =>
                 "AdGuard Home is not configured. Router monitoring remains active.",
@@ -1041,9 +1273,33 @@ namespace RouterPilot.ViewModels
 
 
         public ObservableCollection<WifiRadioInfo> WifiNetworks { get; } = new();
+        public IReadOnlyList<WifiRadioInfo> ActiveWifiNetworks => WifiNetworks.Where(network => network.IsOperational).ToArray();
+        public IReadOnlyList<WifiRadioInfo> InactiveWifiNetworks => WifiNetworks.Where(network => !network.IsOperational).ToArray();
+        public int ActiveWifiNetworkCount => ActiveWifiNetworks.Count;
+        public string ActiveWifiNetworkSummary => WifiNetworks.Count == 0
+            ? string.IsNullOrWhiteSpace(WifiRefreshError) ? "Wi-Fi status not yet observed" : "Wi-Fi status unavailable"
+            : ActiveWifiNetworkCount > 0
+                ? $"{ActiveWifiNetworkCount:N0} active network{(ActiveWifiNetworkCount == 1 ? string.Empty : "s")} · {WifiUniqueClientTotal:N0} connected clients"
+                : WifiNetworks.All(network => network.StatusDisplay == RouterPilotStatusPresentation.Disabled)
+                    ? "No active networks · 0 connected clients"
+                    : "Operational network status unavailable";
+        public string ActiveWifiBandsSummary => string.Join(" · ", ActiveWifiNetworks
+            .Select(network => network.Band)
+            .Where(band => band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase) ||
+                           band.StartsWith("5", StringComparison.OrdinalIgnoreCase) ||
+                           band.StartsWith("6", StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(band => band, StringComparer.OrdinalIgnoreCase));
         public ObservableCollection<WifiSignalQualitySummary> WifiSignalQuality { get; } = new();
         public ObservableCollection<WifiWeakClientInfo> WeakWifiClients { get; } = new();
+        public ISeries[] WifiSignalMapSeries { get; }
+        public IEnumerable<WifiSignalMapPoint> WifiSignalMapPoints => _wifiSignalMapPoints;
+        public Axis[] WifiSignalMapXAxes { get; }
+        public Axis[] WifiSignalMapYAxes { get; }
+        public ISeries[] WifiBandDistributionSeries { get; private set; } = [];
         public int WifiClientsWithSignal { get; private set; }
+        public int WifiClientsWithoutSignal => Math.Max(0, WifiUniqueClientTotal - WifiClientsWithSignal);
+        public string WifiMapDiagnosticSummary => $"{WifiUniqueClientTotal} wireless devices · {_wifiSignalMapPoints.Count} plotted · {WifiClientsWithoutSignal} signal unavailable";
         public int WifiClientTotal { get; private set; }
         public bool HasWifiNetworks => WifiNetworks.Count > 0;
         public bool HasWeakWifiClients => WeakWifiClients.Count > 0;
@@ -1086,8 +1342,41 @@ namespace RouterPilot.ViewModels
         [ObservableProperty] private string lanStatus = string.Empty;
         [ObservableProperty] private bool portForwardIsLoading;
         [ObservableProperty] private string portForwardStatus = string.Empty;
-        public bool PortForwardingSupported => RouterCapabilities.PortForwarding.Read;
+        private bool portForwardDiscoveryAttempted;
+        private bool portForwardGlInetAvailable;
+        private bool portForwardOpenWrtAvailable;
+        public bool PortForwardingSupported => portForwardDiscoveryAttempted
+            ? portForwardGlInetAvailable || portForwardOpenWrtAvailable
+            : RouterCapabilities.PortForwarding.Read;
+        public bool PortForwardingCoverageComplete => portForwardDiscoveryAttempted
+            && portForwardGlInetAvailable && portForwardOpenWrtAvailable;
+        public string PortForwardingCoverageStatusDisplay => !portForwardDiscoveryAttempted || PortForwardIsLoading
+            ? "Inspecting GL.iNet and OpenWrt configurations…"
+            : PortForwardingCoverageComplete
+                ? "GL.iNet and OpenWrt configurations inspected"
+                : !PortForwardingSupported
+                    ? "Forwarding discovery unavailable"
+                    : "Forwarding discovery is incomplete";
         public bool PortForwardingWriteSupported => RouterCapabilities.PortForwarding.Write && !PortForwardIsLoading;
+        public bool PortForwardingMutationAvailable => RouterCapabilities.PortForwarding.Write;
+        public string PortForwardingLoadState => PortForwardIsLoading
+            ? "Inspecting firewall configuration"
+            : !portForwardDiscoveryAttempted ? "Not yet inspected"
+            : portForwardGlInetAvailable && portForwardOpenWrtAvailable ? "Complete source coverage"
+            : PortForwardingSupported ? "Partial source coverage" : "Configuration unavailable";
+        public string PortForwardingSummaryDetail => !PortForwardingSupported
+            ? "Neither the GL.iNet interface nor OpenWrt firewall configuration could be read."
+            : portForwardGlInetAvailable && portForwardOpenWrtAvailable && PortForwardRules.Count == 0
+                ? "Both configuration sources were inspected; no port forwarding rules are configured."
+            : !portForwardGlInetAvailable && portForwardOpenWrtAvailable && PortForwardRules.Count == 0
+                ? "OpenWrt returned no redirects; GL.iNet discovery is unavailable, so coverage is partial."
+            : portForwardGlInetAvailable && !portForwardOpenWrtAvailable && PortForwardRules.Count == 0
+                ? "No rules were returned by the GL.iNet interface. OpenWrt/LuCI coverage is unavailable."
+            : portForwardGlInetAvailable && !portForwardOpenWrtAvailable
+                ? "GL.iNet rules are shown; OpenWrt/LuCI coverage is unavailable. Configured mappings do not prove external reachability."
+            : !portForwardGlInetAvailable && portForwardOpenWrtAvailable
+                ? "OpenWrt rules are shown; GL.iNet coverage is unavailable. OpenWrt-discovered rules are read-only."
+                : "Configured mappings do not prove external reachability.";
 
         // Firewall & Inbound Access is intentionally limited to the authoritative
         // aggregate port-forward snapshot currently available in RouterPilot.
@@ -1110,15 +1399,53 @@ namespace RouterPilot.ViewModels
         public string DmzDisplay => "Unknown";
         public string WanRemoteAdministrationDisplay => "Unknown";
 
-        partial void OnPortForwardIsLoadingChanged(bool value) => OnPropertyChanged(nameof(PortForwardingWriteSupported));
+        partial void OnPortForwardIsLoadingChanged(bool value)
+        {
+            OnPropertyChanged(nameof(PortForwardingWriteSupported));
+            OnPropertyChanged(nameof(PortForwardingLoadState));
+            OnPropertyChanged(nameof(PortForwardingCoverageStatusDisplay));
+        }
 
         public void SetPortForwardingCapabilities(bool read, bool write)
         {
             RouterCapabilities.PortForwarding.Read = read;
             RouterCapabilities.PortForwarding.Write = write;
             OnPropertyChanged(nameof(PortForwardingSupported));
+            OnPropertyChanged(nameof(PortForwardingCoverageComplete));
+            OnPropertyChanged(nameof(PortForwardingCoverageStatusDisplay));
             OnPropertyChanged(nameof(PortForwardingWriteSupported));
+            OnPropertyChanged(nameof(PortForwardingMutationAvailable));
+            OnPropertyChanged(nameof(PortForwardingLoadState));
+            OnPropertyChanged(nameof(PortForwardingSummaryDetail));
             NotifyExposureSummary();
+        }
+
+        public void SetPortForwardingDiscovery(PortForwardDiscoveryResult result)
+        {
+            portForwardDiscoveryAttempted = true;
+            portForwardGlInetAvailable = result.GlInetAvailable;
+            portForwardOpenWrtAvailable = result.OpenWrtAvailable;
+            RouterCapabilities.PortForwarding.Read = result.AnySourceAvailable;
+            RouterCapabilities.PortForwarding.Write = result.GlInetMutationAvailable;
+            OnPropertyChanged(nameof(PortForwardingSupported));
+            OnPropertyChanged(nameof(PortForwardingCoverageComplete));
+            OnPropertyChanged(nameof(PortForwardingCoverageStatusDisplay));
+            OnPropertyChanged(nameof(PortForwardingWriteSupported));
+            OnPropertyChanged(nameof(PortForwardingLoadState));
+            OnPropertyChanged(nameof(PortForwardingSummaryDetail));
+            OnPropertyChanged(nameof(StaticPortForwardCountDisplay));
+            OnPropertyChanged(nameof(EnabledStaticPortForwardCountDisplay));
+            OnPropertyChanged(nameof(DisabledStaticPortForwardCountDisplay));
+            NotifyExposureSummary();
+        }
+
+        public void SetPortForwardingDiscoveryUnavailable()
+        {
+            portForwardDiscoveryAttempted = true;
+            portForwardGlInetAvailable = false;
+            portForwardOpenWrtAvailable = false;
+            SetPortForwardingCapabilities(false, false);
+            OnPropertyChanged(nameof(PortForwardingSummaryDetail));
         }
         public ObservableCollection<string> DhcpWarnings { get; } = new();
 
@@ -1186,30 +1513,39 @@ namespace RouterPilot.ViewModels
                 .Any(client => !string.Equals(client.Signal, "-", StringComparison.Ordinal));
             RouterCapabilities.WiFi.ChannelWidthRead = networkList
                 .Any(network => !string.Equals(network.ChannelWidth, "N/A", StringComparison.Ordinal));
-            UpdateWifiIntelligence(networkList);
+            List<WifiRadioInfo> activeNetworks = networkList.Where(network => network.IsOperational).ToList();
+            UpdateWifiIntelligence(activeNetworks);
             RebuildLanClients();
             ReevaluatePortForwardIntelligence();
             OnPropertyChanged(nameof(GuestWifiNetworks));
             OnPropertyChanged(nameof(HasGuestWifiNetworks));
             OnPropertyChanged(nameof(HasWifiNetworks));
+            OnPropertyChanged(nameof(ActiveWifiNetworks));
+            OnPropertyChanged(nameof(InactiveWifiNetworks));
+            OnPropertyChanged(nameof(ActiveWifiNetworkCount));
+            OnPropertyChanged(nameof(ActiveWifiNetworkSummary));
+            OnPropertyChanged(nameof(ActiveWifiBandsSummary));
 
-            WifiRadioInfo? radio24 = networkList.FirstOrDefault(r => r.Band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase));
-            WifiRadioInfo? radio5 = networkList.FirstOrDefault(r => r.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase));
+            WifiRadioInfo? radio24 = activeNetworks.FirstOrDefault(r => r.Band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase));
+            WifiRadioInfo? radio5 = activeNetworks.FirstOrDefault(r => r.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase));
 
             Wifi24Ssid = radio24?.Ssid ?? "Not detected";
             Wifi24Channel = radio24 == null ? "-" : $"Channel {radio24.Channel}";
-            Wifi24Clients = $"{networkList.Where(r => r.Band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase)).Sum(r => r.ClientCount)} clients";
+            Wifi24Clients = $"{activeNetworks.Where(r => r.Band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase)).Sum(r => r.ClientCount)} clients";
             Wifi24Status = radio24?.StatusDisplay ?? RouterPilotStatusPresentation.NotAvailable;
 
             Wifi5Ssid = radio5?.Ssid ?? "Not detected";
             Wifi5Channel = radio5 == null ? "-" : $"Channel {radio5.Channel}";
-            Wifi5Clients = $"{networkList.Where(r => r.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase)).Sum(r => r.ClientCount)} clients";
+            Wifi5Clients = $"{activeNetworks.Where(r => r.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase)).Sum(r => r.ClientCount)} clients";
             Wifi5Status = radio5?.StatusDisplay ?? RouterPilotStatusPresentation.NotAvailable;
         }
 
+        public void ClearWifiRadiosForRouterSwitch() => UpdateWifiRadios([]);
+
         private void UpdateWifiIntelligence(IEnumerable<WifiRadioInfo> networks)
         {
-            List<(WifiRadioInfo Network, WifiClientInfo Client, int Signal)> clients = networks
+            List<WifiRadioInfo> activeNetworks = networks.ToList();
+            List<(WifiRadioInfo Network, WifiClientInfo Client, int Signal)> clients = activeNetworks
                 .SelectMany(network => network.Clients.Select(client => (Network: network, Client: client, Signal: ParseWifiSignal(client.Signal))))
                 .ToList();
 
@@ -1223,6 +1559,26 @@ namespace RouterPilot.ViewModels
             Wifi5ClientTotal = uniqueClients.Count(item => item.Network.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase));
             Wifi6ClientTotal = uniqueClients.Count(item => item.Network.Band.StartsWith("6", StringComparison.OrdinalIgnoreCase));
             WifiGuestClientTotal = uniqueClients.Count(item => item.Network.IsVerifiedGuestNetwork);
+            _wifi24Distribution[0] = Wifi24ClientTotal;
+            _wifi5Distribution[0] = Wifi5ClientTotal;
+            _wifi6Distribution[0] = Wifi6ClientTotal;
+            _wifiUnknownDistribution[0] = uniqueClients.Count - Wifi24ClientTotal - Wifi5ClientTotal - Wifi6ClientTotal;
+            List<ISeries> activeBandSeries = [];
+            if (activeNetworks.Any(network => network.Band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase))) activeBandSeries.Add(_wifi24BandSeries);
+            if (activeNetworks.Any(network => network.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase))) activeBandSeries.Add(_wifi5BandSeries);
+            if (activeNetworks.Any(network => network.Band.StartsWith("6", StringComparison.OrdinalIgnoreCase))) activeBandSeries.Add(_wifi6BandSeries);
+            if (_wifiUnknownDistribution[0] > 0) activeBandSeries.Add(_wifiUnknownBandSeries);
+            if (!WifiBandDistributionSeries.SequenceEqual(activeBandSeries))
+            {
+                WifiBandDistributionSeries = activeBandSeries.ToArray();
+                OnPropertyChanged(nameof(WifiBandDistributionSeries));
+            }
+            _wifiSignalMapPoints.Clear();
+            foreach ((WifiRadioInfo network, WifiClientInfo client, int signal) in uniqueClients.Where(item => item.Signal != int.MinValue))
+            {
+                double band = network.Band.StartsWith("2.4", StringComparison.OrdinalIgnoreCase) ? 1 : network.Band.StartsWith("5", StringComparison.OrdinalIgnoreCase) ? 2 : network.Band.StartsWith("6", StringComparison.OrdinalIgnoreCase) ? 3 : 3.25;
+                _wifiSignalMapPoints.Add(new WifiSignalMapPoint(client.Name, network.Band, network.Ssid, client.DisplayIpAddress, client.DisplaySignal, client.SignalQuality, band, signal, client.WirelessGeneration, client.RxLinkRate, client.TxLinkRate, client.DisplayMacAddress, client.Channel, client.ChannelWidth));
+            }
             List<(WifiRadioInfo Network, WifiClientInfo Client, int Signal)> samples = clients
                 .Where(item => item.Signal != int.MinValue)
                 .ToList();
@@ -1256,6 +1612,8 @@ namespace RouterPilot.ViewModels
             }
 
             OnPropertyChanged(nameof(WifiClientsWithSignal));
+            OnPropertyChanged(nameof(WifiClientsWithoutSignal));
+            OnPropertyChanged(nameof(WifiMapDiagnosticSummary));
             OnPropertyChanged(nameof(WifiClientTotal));
             OnPropertyChanged(nameof(WifiSignalAvailabilityDisplay));
             OnPropertyChanged(nameof(HasWeakWifiClients));
@@ -1295,6 +1653,7 @@ namespace RouterPilot.ViewModels
             DhcpSnapshot snapshot,
             IReadOnlyDictionary<string, ClientProfile> profiles)
         {
+            ApplyObservedLeaseNames(snapshot.Reservations, snapshot.Leases);
             _displayNames.UpdateRouterReservations(snapshot.Reservations);
             ApplyDhcpProfileCorrelation(snapshot.Leases, profiles);
             ApplyDhcpProfileCorrelation(snapshot.Reservations, profiles);
@@ -1335,7 +1694,7 @@ namespace RouterPilot.ViewModels
                 ? ClientIdentity.NormalizeMac(selected.MacAddress)
                 : null;
             Dictionary<string, LanClientInfo> clients = new(StringComparer.OrdinalIgnoreCase);
-            foreach (DhcpLeaseInfo lease in DhcpLeases)
+            foreach (DhcpLeaseInfo lease in DhcpLeases.Where(IsCurrentDhcpLease))
             {
                 string mac = ClientIdentity.NormalizeMac(lease.MacAddress);
                 if (!ClientIdentity.IsMacKey(mac)) continue;
@@ -1459,6 +1818,7 @@ namespace RouterPilot.ViewModels
             OnPropertyChanged(nameof(EnabledStaticPortForwardCountDisplay));
             OnPropertyChanged(nameof(DisabledStaticPortForwardCountDisplay));
             OnPropertyChanged(nameof(WanLanForwardingDisplay));
+            OnPropertyChanged(nameof(PortForwardingSummaryDetail));
             OnPropertyChanged(nameof(UpnpDisplay));
             OnPropertyChanged(nameof(UpnpMappingCountDisplay));
             OnPropertyChanged(nameof(DmzDisplay));
@@ -1479,6 +1839,32 @@ namespace RouterPilot.ViewModels
             }
         }
 
+        private static void ApplyObservedLeaseNames(
+            IEnumerable<DhcpReservationInfo> reservations,
+            IEnumerable<DhcpLeaseInfo> leases)
+        {
+            Dictionary<string, DhcpLeaseInfo> leasesByMac = leases
+                .Where(lease => ClientIdentity.IsMacKey(lease.MacAddress))
+                .GroupBy(lease => ClientIdentity.NormalizeMac(lease.MacAddress), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (DhcpReservationInfo reservation in reservations)
+            {
+                // Never replace a configured UCI/GL.iNet name.  An observed
+                // lease name is presentation-only and is accepted solely on an
+                // exact MAC match, the same identity used by View client.
+                if (!string.IsNullOrWhiteSpace(reservation.ConfiguredName) ||
+                    !IsUnavailableDhcpName(reservation.Hostname) ||
+                    !leasesByMac.TryGetValue(ClientIdentity.NormalizeMac(reservation.MacAddress), out DhcpLeaseInfo? lease))
+                    continue;
+
+                string observedName = !IsUnavailableDhcpName(lease.ClientName)
+                    ? lease.ClientName
+                    : lease.Hostname;
+                if (!IsUnavailableDhcpName(observedName)) reservation.Hostname = observedName;
+            }
+        }
+
         private static void ApplyDhcpProfileCorrelation(
             IEnumerable<DhcpReservationInfo> reservations,
             IReadOnlyDictionary<string, ClientProfile> profiles)
@@ -1491,6 +1877,21 @@ namespace RouterPilot.ViewModels
                 if (string.IsNullOrWhiteSpace(reservation.ConfiguredName) && !string.IsNullOrWhiteSpace(profile.Nickname)) reservation.Hostname = profile.Nickname;
                 if (!string.IsNullOrWhiteSpace(profile.Category)) reservation.DeviceType = profile.Category;
             }
+        }
+
+        private void RefreshCurrentDeviceSnapshot()
+        {
+            if (_clientInventory is null || _activeRouter is null ||
+                !_activeRouter.TryGetCurrentProfileId(out string profileId))
+            {
+                CurrentDeviceSnapshot = OverviewCurrentDeviceSnapshot.Waiting;
+                return;
+            }
+
+            CurrentDeviceSnapshot = OverviewCurrentDeviceProjection.Create(
+                _clientInventory.DeviceSnapshot,
+                profileId,
+                _activeRouter.Version);
         }
 
         private static bool IsUnavailableDhcpName(string? value) =>
@@ -1653,43 +2054,14 @@ namespace RouterPilot.ViewModels
         {
             OnPropertyChanged(nameof(AdGuardSessionQueriesDisplay));
             OnPropertyChanged(nameof(AdGuardSessionBlockedDisplay));
+            OnPropertyChanged(nameof(AdGuardSessionAllowedDisplay));
             OnPropertyChanged(nameof(AdGuardSessionBlockRateDisplay));
+            OnPropertyChanged(nameof(AdGuardSessionBlockRatePercent));
+            OnPropertyChanged(nameof(HasAdGuardSessionData));
+            OnPropertyChanged(nameof(AdGuardSessionInsight));
             OnPropertyChanged(nameof(AdGuardSessionSamplesDisplay));
             OnPropertyChanged(nameof(AdGuardSessionDurationDisplay));
             OnPropertyChanged(nameof(AdGuardSessionHistoryDisplay));
-        }
-
-        public string BuildProtectionSummary()
-        {
-            StringBuilder text = new("RouterPilot Protection Summary\n");
-            text.AppendLine($"AdGuard: {(IsAdGuardAvailable ? "Available" : "Unavailable")}");
-            text.AppendLine($"DNS requests: {AdGuardQueriesDisplay}");
-            text.AppendLine($"Blocked: {AdGuardBlockedDisplay}");
-            text.AppendLine($"Block rate: {AdGuardBlockRateDisplay}");
-            text.AppendLine($"Session requests: {AdGuardSessionQueriesDisplay}");
-            text.AppendLine($"Session blocked: {AdGuardSessionBlockedDisplay}");
-            text.AppendLine($"Session samples: {AdGuardSessionSamplesDisplay}");
-            text.AppendLine("Domains, query history, client identities and credentials omitted.");
-            text.AppendLine($"Generated: {DateTime.Now:g}");
-            return text.ToString();
-        }
-
-        public string BuildFirewallExposureSummary()
-        {
-            StringBuilder text = new("RouterPilot Firewall & Inbound Access Summary\n");
-            text.AppendLine($"Port-forward telemetry: {ExposureTelemetryDisplay}");
-            text.AppendLine($"Static port forwards: {StaticPortForwardCountDisplay}");
-            text.AppendLine($"Enabled static forwards: {EnabledStaticPortForwardCountDisplay}");
-            text.AppendLine($"Disabled static forwards: {DisabledStaticPortForwardCountDisplay}");
-            text.AppendLine($"WAN to LAN forwarding: {WanLanForwardingDisplay}");
-            text.AppendLine($"UPnP: {UpnpDisplay}");
-            text.AppendLine($"Active dynamic mappings: {UpnpMappingCountDisplay}");
-            text.AppendLine($"DMZ: {DmzDisplay}");
-            text.AppendLine($"WAN remote administration: {WanRemoteAdministrationDisplay}");
-            text.AppendLine("RouterPilot does not externally test whether configured mappings are reachable from the public Internet.");
-            text.AppendLine("Rule addresses, ports, client identities and descriptions omitted.");
-            text.AppendLine($"Generated: {DateTime.Now:g}");
-            return text.ToString();
         }
 
         public void UpdateAdGuardStatistics(
@@ -1706,6 +2078,18 @@ namespace RouterPilot.ViewModels
             RecordAdGuardSessionStatistics(statistics);
             AdGuardAverageProcessingTimeSeconds = statistics.AverageProcessingTimeSeconds;
             OnPropertyChanged(nameof(AdGuardAverageProcessingTimeSeconds));
+            OnPropertyChanged(nameof(AdGuardAverageProcessingMillisecondsDisplay));
+            _hasAdGuardStatistics = statistics.TotalQueries >= 0 &&
+                                    statistics.BlockedQueries >= 0 &&
+                                    statistics.BlockedQueries <= statistics.TotalQueries;
+            OnPropertyChanged(nameof(HasAdGuardAggregateStatistics));
+            _adGuardStatisticsQueries = statistics.TotalQueries;
+            _adGuardStatisticsBlocked = statistics.BlockedQueries;
+            OnPropertyChanged(nameof(AdGuardAllowedQueriesDisplay));
+            OnPropertyChanged(nameof(AdGuardAllowedPercentageDisplay));
+            _hasCompatibleBlockedHistory = statistics.HasCompatibleBlockedHistory;
+            OnPropertyChanged(nameof(HasCompatibleBlockedHistory));
+            OnPropertyChanged(nameof(AdGuardHistoryLimitationText));
             string timeUnits =
                 string.IsNullOrWhiteSpace(
                     statistics.QueryHistoryTimeUnits)
@@ -1726,6 +2110,10 @@ namespace RouterPilot.ViewModels
                     .ToList();
 
             UpdateQueryHistory(incomingHistory, timeUnits);
+            UpdateAdGuardActivitySeries();
+            UpdateAdGuardActivityAxes();
+            OnPropertyChanged(nameof(HasAdGuardQueryHistory));
+            OnPropertyChanged(nameof(AdGuardHistoryPeriodDisplay));
 
             ReplaceCollection(
                 TopClients,
@@ -1738,6 +2126,7 @@ namespace RouterPilot.ViewModels
             ReplaceCollection(
                 TopBlockedDomains,
                 statistics.TopBlockedDomains);
+            NotifyAdGuardRankings();
         }
 
         public void UpdateRankingsFromQueryLog(
@@ -1831,6 +2220,18 @@ namespace RouterPilot.ViewModels
                                 item.Name,
                                 item.Count)));
             }
+
+            NotifyAdGuardRankings();
+        }
+
+        private void NotifyAdGuardRankings()
+        {
+            OnPropertyChanged(nameof(HasMostBlockedDomain));
+            OnPropertyChanged(nameof(MostBlockedDomainName));
+            OnPropertyChanged(nameof(MostBlockedDomainCountDisplay));
+            OnPropertyChanged(nameof(TopBlockedDomainsPreview));
+            OnPropertyChanged(nameof(TopQueriedDomainsPreview));
+            OnPropertyChanged(nameof(TopClientsPreview));
         }
 
         private static AdGuardRankedItem CreateRankedItem(
@@ -1912,9 +2313,25 @@ namespace RouterPilot.ViewModels
             }
 
             AdGuardQueryHistory.Clear();
+            _hasAdGuardStatistics = false;
+            OnPropertyChanged(nameof(HasAdGuardAggregateStatistics));
+            _adGuardStatisticsQueries = 0;
+            _adGuardStatisticsBlocked = 0;
+            OnPropertyChanged(nameof(AdGuardAllowedQueriesDisplay));
+            OnPropertyChanged(nameof(AdGuardAllowedPercentageDisplay));
+            _hasCompatibleBlockedHistory = false;
+            OnPropertyChanged(nameof(HasCompatibleBlockedHistory));
+            OnPropertyChanged(nameof(AdGuardHistoryLimitationText));
+            _activitySeriesUsesBlockedHistory = null;
+            UpdateAdGuardActivitySeries();
+            _adGuardActivityScaleUpperBound = 0;
+            UpdateAdGuardActivityAxes();
+            OnPropertyChanged(nameof(HasAdGuardQueryHistory));
+            OnPropertyChanged(nameof(AdGuardHistoryPeriodDisplay));
             TopClients.Clear();
             TopQueriedDomains.Clear();
             TopBlockedDomains.Clear();
+            NotifyAdGuardRankings();
 
             _adGuardPreviousQueries = null;
             _adGuardPreviousBlocked = null;
@@ -1927,6 +2344,7 @@ namespace RouterPilot.ViewModels
 
             AdGuardAverageProcessingTimeSeconds = null;
             OnPropertyChanged(nameof(AdGuardAverageProcessingTimeSeconds));
+            OnPropertyChanged(nameof(AdGuardAverageProcessingMillisecondsDisplay));
 
             AdGuardProtectionEnabled = false;
             AdGuardProtectionPaused = false;
@@ -1943,6 +2361,153 @@ namespace RouterPilot.ViewModels
                 ? AdGuardQueryHistory[index]
                     .FormatTimeLabel(_queryHistoryTimeUnits)
                 : string.Empty;
+        }
+
+        private static bool IsCompatibleHistoryPoint(AdGuardTimePoint point) =>
+            point.Queries >= 0 && point.Blocked >= 0 && point.Blocked <= point.Queries;
+
+        private static string FormatQueryCountAxisLabel(double value)
+        {
+            if (!double.IsFinite(value) || value < 0) return string.Empty;
+            if (value >= 1_000_000) return $"{value / 1_000_000d:0.#}M";
+            if (value >= 1_000) return $"{value / 1_000d:0.#}k";
+            return value.ToString("0");
+        }
+
+        private void UpdateAdGuardActivityChartTheme()
+        {
+            if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+            {
+                dispatcher.BeginInvoke(UpdateAdGuardActivityChartTheme);
+                return;
+            }
+
+            bool dark = ThemeService.IsDarkActive;
+            SKColor text = SKColor.Parse(dark ? "#CBD5E1" : "#475569");
+            SKColor mutedText = SKColor.Parse(dark ? "#AAB4C4" : "#64748B");
+            SKColor grid = SKColor.Parse(dark ? "#55343A46" : "#66CBD5E1");
+
+            QueryHistoryXAxes[0].LabelsPaint = new SolidColorPaint(text);
+            QueryHistoryXAxes[0].NamePaint = new SolidColorPaint(text);
+            QueryHistoryXAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+            QueryHistoryYAxes[0].LabelsPaint = new SolidColorPaint(text);
+            QueryHistoryYAxes[0].NamePaint = new SolidColorPaint(text);
+            QueryHistoryYAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+            OverviewQueryHistoryYAxes[0].LabelsPaint = new SolidColorPaint(text);
+            OverviewQueryHistoryYAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+
+            AdGuardActivityXAxes[0].LabelsPaint = new SolidColorPaint(text);
+            AdGuardActivityXAxes[0].NamePaint = new SolidColorPaint(text);
+            AdGuardActivityXAxes[0].SeparatorsPaint = null;
+            AdGuardActivityYAxes[0].LabelsPaint = new SolidColorPaint(text);
+            AdGuardActivityYAxes[0].NamePaint = new SolidColorPaint(text);
+            AdGuardActivityYAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+
+            AdGuardActivityLegendTextPaint = new SolidColorPaint(text);
+            AdGuardActivityTooltipTextPaint = new SolidColorPaint(text);
+            AdGuardActivityTooltipBackgroundPaint = new SolidColorPaint(
+                SKColor.Parse(dark ? "#FF22262F" : "#FFFFFFFF"));
+
+            if (_allowedActivitySeries is not null)
+                _allowedActivitySeries.Fill = new SolidColorPaint(SKColor.Parse(dark ? "#4F8DFF" : "#2563EB"));
+            if (_blockedActivitySeries is not null)
+                _blockedActivitySeries.Fill = new SolidColorPaint(SKColor.Parse(dark ? "#37C871" : "#16A34A"));
+            if (_totalActivitySeries is not null)
+                _totalActivitySeries.Fill = new SolidColorPaint(SKColor.Parse(dark ? "#4F8DFF" : "#2563EB"));
+
+            OnPropertyChanged(nameof(QueryHistoryXAxes));
+            OnPropertyChanged(nameof(QueryHistoryYAxes));
+            OnPropertyChanged(nameof(OverviewQueryHistoryYAxes));
+            OnPropertyChanged(nameof(AdGuardActivityXAxes));
+            OnPropertyChanged(nameof(AdGuardActivityYAxes));
+            OnPropertyChanged(nameof(AdGuardActivityLegendTextPaint));
+            OnPropertyChanged(nameof(AdGuardActivityTooltipTextPaint));
+            OnPropertyChanged(nameof(AdGuardActivityTooltipBackgroundPaint));
+        }
+
+        private void DashboardViewModel_ThemeChanged(object? sender, EventArgs e)
+        {
+            UpdateAdGuardActivityChartTheme();
+            UpdateNetworkTrafficChartTheme();
+            OnPropertyChanged(nameof(NetworkHealthViewColour));
+            OnPropertyChanged(nameof(NetworkHealthColour));
+            OnPropertyChanged(nameof(CpuHealthColour));
+            OnPropertyChanged(nameof(MemoryHealthColour));
+            OnPropertyChanged(nameof(StorageHealthColour));
+            OnPropertyChanged(nameof(TemperatureHealthColour));
+            OnPropertyChanged(nameof(RouterStatusColour));
+            OnPropertyChanged(nameof(AdGuardStatusColour));
+            OnPropertyChanged(nameof(InternetStatusColour));
+            OnPropertyChanged(nameof(VpnStatusColour));
+            OnPropertyChanged(nameof(DhcpStatusColour));
+            OnPropertyChanged(nameof(DataFreshnessColour));
+        }
+
+        private void UpdateNetworkTrafficChartTheme()
+        {
+            if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+            {
+                dispatcher.BeginInvoke(UpdateNetworkTrafficChartTheme);
+                return;
+            }
+
+            bool dark = ThemeService.IsDarkActive;
+            var text = SKColor.Parse(dark ? "#CBD5E1" : "#475569");
+            var grid = SKColor.Parse(dark ? "#55343A46" : "#66CBD5E1");
+            NetworkTrafficLegendTextPaint = new SolidColorPaint(text);
+            NetworkTrafficXAxes[0].LabelsPaint = new SolidColorPaint(text);
+            NetworkTrafficXAxes[0].NamePaint = new SolidColorPaint(text);
+            NetworkTrafficXAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+            NetworkTrafficYAxes[0].LabelsPaint = new SolidColorPaint(text);
+            NetworkTrafficYAxes[0].NamePaint = new SolidColorPaint(text);
+            NetworkTrafficYAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+            OnPropertyChanged(nameof(NetworkTrafficLegendTextPaint));
+            OnPropertyChanged(nameof(NetworkTrafficXAxes));
+            OnPropertyChanged(nameof(NetworkTrafficYAxes));
+        }
+
+        private void UpdateAdGuardActivityAxes()
+        {
+            int count = AdGuardQueryHistory.Count;
+            AdGuardActivityXAxes[0].MinStep = Math.Max(1d, Math.Ceiling(count / 6d));
+            if (count == 0) return;
+
+            double peak = AdGuardQueryHistory
+                .Where(point => point.Queries >= 0)
+                .Select(point => (double)point.Queries)
+                .DefaultIfEmpty(0)
+                .Max();
+
+            if (_adGuardActivityScaleUpperBound <= 0 ||
+                peak > _adGuardActivityScaleUpperBound * 0.85d ||
+                peak < _adGuardActivityScaleUpperBound * 0.45d)
+            {
+                _adGuardActivityScaleUpperBound = NiceAxisUpperBound(peak);
+            }
+
+            AdGuardActivityYAxes[0].MinLimit = 0;
+            AdGuardActivityYAxes[0].MaxLimit = _adGuardActivityScaleUpperBound;
+            AdGuardActivityYAxes[0].MinStep = Math.Max(1d, Math.Ceiling(_adGuardActivityScaleUpperBound / 4d));
+        }
+
+        private static double NiceAxisUpperBound(double maximum)
+        {
+            if (!double.IsFinite(maximum) || maximum <= 0) return 10;
+            double target = maximum * 1.1d;
+            double magnitude = Math.Pow(10, Math.Floor(Math.Log10(target)));
+            double normalized = target / magnitude;
+            double step = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10;
+            return step * magnitude;
+        }
+
+        private void UpdateAdGuardActivitySeries()
+        {
+            if (_activitySeriesUsesBlockedHistory == _hasCompatibleBlockedHistory) return;
+            _activitySeriesUsesBlockedHistory = _hasCompatibleBlockedHistory;
+            AdGuardActivitySeries = _hasCompatibleBlockedHistory
+                ? [_allowedActivitySeries!, _blockedActivitySeries!]
+                : [_totalActivitySeries!];
+            OnPropertyChanged(nameof(AdGuardActivitySeries));
         }
 
         private void UpdateQueryHistory(
@@ -2227,17 +2792,33 @@ namespace RouterPilot.ViewModels
         partial void OnRouterConnectedChanged(
             bool value)
         {
+            if (value) HeaderRouterConnecting = false;
+            OnPropertyChanged(nameof(CurrentRouterProfileName));
+            NotifyHeaderRouterState();
             RefreshStatusIndicators();
             UpdateDhcpReservationWriteCapability();
             OnPropertyChanged(nameof(CanManageDhcpReservations));
         }
 
-        partial void OnIsInitialisingChanged(bool value) => RefreshStatusIndicators();
+        partial void OnIsInitialisingChanged(bool value)
+        {
+            NotifyHeaderRouterState();
+            RefreshStatusIndicators();
+        }
+
+        partial void OnHeaderRouterConnectingChanged(bool value) => NotifyHeaderRouterState();
+
+        partial void OnRouterModelChanged(string value) => NotifyHeaderRouterState();
+
+        partial void OnHostnameChanged(string value) => NotifyHeaderRouterState();
 
         partial void OnNetworkHealthChanged(NetworkHealthSnapshot value) => OnPropertyChanged(nameof(NetworkHealthColour));
 
-        partial void OnNetworkHealthViewChanged(NetworkHealthViewSnapshot value) =>
+        partial void OnNetworkHealthViewChanged(NetworkHealthViewSnapshot value)
+        {
             OnPropertyChanged(nameof(NetworkHealthViewColour));
+            OnPropertyChanged(nameof(OverviewCoreConditions));
+        }
 
         partial void OnVpnSummaryChanged(VpnSummaryState value)
         {
@@ -2271,10 +2852,13 @@ namespace RouterPilot.ViewModels
             OnPropertyChanged(nameof(AdGuardQueriesDisplay));
             OnPropertyChanged(nameof(AdGuardBlockedDisplay));
             OnPropertyChanged(nameof(AdGuardBlockRateDisplay));
+            OnPropertyChanged(nameof(HasAdGuardSessionData));
+            OnPropertyChanged(nameof(AdGuardSessionInsight));
             OnPropertyChanged(nameof(AdGuardLiveStatusText));
             OnPropertyChanged(nameof(TopClientsEmptyText));
             OnPropertyChanged(nameof(TopBlockedDomainsEmptyText));
             OnPropertyChanged(nameof(TopQueriedDomainsEmptyText));
+            NotifyAdGuardRankings();
             RefreshStatusIndicators();
             NotifyRouterHealthChanged();
         }
@@ -2453,9 +3037,6 @@ namespace RouterPilot.ViewModels
             OnPropertyChanged(nameof(RouterHealthHealthyConditions));
             OnPropertyChanged(nameof(RouterHealthAttentionText));
             OnPropertyChanged(nameof(RouterHealthHealthyText));
-            OnPropertyChanged(nameof(InternetQualityState));
-            OnPropertyChanged(nameof(InternetQualityDetail));
-            OnPropertyChanged(nameof(InternetQualityColour));
             OnPropertyChanged(nameof(RouterLastRebootEstimate));
         }
 
@@ -2502,13 +3083,6 @@ namespace RouterPilot.ViewModels
             OnPropertyChanged(nameof(Temperature));
             NotifyResourceHealthChanged();
             OnPropertyChanged(nameof(NetworkHealthRouterSummary));
-        }
-
-        partial void OnLatencyChanged(string value)
-        {
-            OnPropertyChanged(nameof(InternetQualityState));
-            OnPropertyChanged(nameof(InternetQualityDetail));
-            OnPropertyChanged(nameof(InternetQualityColour));
         }
 
         partial void OnUptimeChanged(string value) => OnPropertyChanged(nameof(RouterLastRebootEstimate));

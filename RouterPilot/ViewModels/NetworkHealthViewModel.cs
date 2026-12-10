@@ -24,10 +24,6 @@ public sealed partial class NetworkHealthViewModel : ObservableObject, IDisposab
     private bool _disposed;
 
     [ObservableProperty] private NetworkHealthViewSnapshot snapshot = new("Initializing", RouterPilotStatus.Pending, "Waiting for the existing router refresh.", []);
-    public IReadOnlyList<NetworkHealthViewCheck> Checks => Snapshot.Checks;
-    public string OverallStatus => Snapshot.OverallStatus;
-    public string OverallDetail => Snapshot.OverallDetail;
-    public string OverallColour => RouterPilotStatusPresentation.Colour(Snapshot.OverallSeverity);
 
     public NetworkHealthViewModel(DashboardViewModel dashboard, IDataFreshnessService freshness, IVpnSummaryService vpn,
         FirmwareUpdateService firmwareUpdates, DataStatisticsViewModel dataStatistics, IUiDispatcher uiDispatcher)
@@ -51,13 +47,19 @@ public sealed partial class NetworkHealthViewModel : ObservableObject, IDisposab
         // The Dashboard also exposes this projection for the Overview. Those
         // presentation-only notifications must not feed back into its source.
         if (e.PropertyName is nameof(DashboardViewModel.NetworkHealthView) or
-            nameof(DashboardViewModel.NetworkHealthViewColour))
+            nameof(DashboardViewModel.NetworkHealthViewColour) or
+            nameof(DashboardViewModel.OverviewCoreConditions) or
+            nameof(DashboardViewModel.IsDashboardRefreshing) or
+            nameof(DashboardViewModel.DataFreshnessFooter) or
+            nameof(DashboardViewModel.DataFreshnessColour) or
+            nameof(DashboardViewModel.DataFreshnessTooltip))
         {
             return;
         }
 
         RebuildOnUiThread();
     }
+
     private void FreshnessChanged() => RebuildOnUiThread();
     private void VpnChanged(VpnSummaryState _) => RebuildOnUiThread();
     private void FirmwareChanged(object? sender, PropertyChangedEventArgs e) => RebuildOnUiThread();
@@ -95,8 +97,7 @@ public sealed partial class NetworkHealthViewModel : ObservableObject, IDisposab
             _dashboard.WifiNetworks.Count(radio => radio.StatusDisplay == RouterPilotStatusPresentation.NotAvailable), _dashboard.WifiUniqueClientTotal,
             _dashboard.DhcpLoaded, _dashboard.DhcpLeases.Count, _dashboard.DhcpReservations.Count, _dashboard.CpuUsageDisplay,
             _dashboard.Temperature, _dashboard.MemoryUsage, _dashboard.StorageUsage, _dashboard.Uptime, _dashboard.LoadAverage,
-            firmware.CurrentVersion, firmwareStatus, _dataStatistics.HasLoaded, _dataStatistics.Status, _dataStatistics.StatusDetail));
-        OnPropertyChanged(nameof(Checks)); OnPropertyChanged(nameof(OverallStatus)); OnPropertyChanged(nameof(OverallDetail)); OnPropertyChanged(nameof(OverallColour));
+            firmware.CurrentVersion, firmwareStatus, _dataStatistics.HasLoaded, _dataStatistics.CurrentCapabilityFact));
     }
 
     private static string VpnDetail(VpnSummaryState vpn) => string.Join(" · ", new[] { vpn.Protocol, vpn.TunnelName, vpn.ProfileName, vpn.Location }.Where(value => !string.IsNullOrWhiteSpace(value)));

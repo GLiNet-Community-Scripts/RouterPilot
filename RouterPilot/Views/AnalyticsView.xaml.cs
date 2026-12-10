@@ -59,12 +59,11 @@ namespace RouterPilot.Views
         {
             // The content blocks are kept in their existing views and bindings;
             // inactive blocks are removed from layout instead of leaving blank space.
-            if (OverviewContent is null || DataStatisticsContent is null || DnsProtectionContent is null)
+            if (OverviewContent is null || DataStatisticsContent is null)
                 return;
 
             OverviewContent.Visibility = AnalyticsTabs.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             DataStatisticsContent.Visibility = AnalyticsTabs.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
-            DnsProtectionContent.Visibility = AnalyticsTabs.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void HistoryRange_Click(object sender, RoutedEventArgs e)
@@ -316,7 +315,7 @@ namespace RouterPilot.Views
             if (sender is FrameworkElement { Tag: string domain } &&
                 Window.GetWindow(this) is DashboardWindow dashboard)
             {
-                dashboard.NavigateToDnsActivityForDomain(domain);
+                dashboard.NavigateToProtectionQueryLog(domain: domain);
             }
         }
 

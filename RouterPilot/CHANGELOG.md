@@ -1,5 +1,96 @@
 # RouterPilot Changelog
 
+## 3.0.0 — Public testing
+
+RouterPilot 3.0 is a new chapter focused on making home-network management understandable. This is a public testing release; capabilities vary by GL.iNet model, firmware, permissions and installed services.
+
+### Tailscale maintenance and stability
+
+- Reports installed Tailscale CLI, installed daemon binary and running daemon versions independently; a stopped service is shown as not running and does not prevent installed-version comparison.
+- Checks official stable Tailscale releases and the Admon community updater channel independently. Update availability follows the community build available to the updater, while a newer official release is shown as separate information.
+- Presents verified installed/up-to-date status separately from the official-release notice. Updates remain user-initiated and are never automatically run.
+- Corrected the Tailscale status text style to use the existing theme-aware `Text.Body` resource instead of an undefined resource, addressing the Maintenance view XAML load failure.
+- Visible-window Maintenance/Tailscale acceptance, live update checks and isolated MSI upgrade testing have not been completed in this packaging run and remain manual checks.
+
+### Product experience
+
+- Refined the Overview with compact Internet, AdGuard Home and connected-device summaries, Network Health, router resources, traffic and recent activity.
+- Reorganized Wi-Fi, Network, Analytics, DNS & Protection, Router & System, Activity & Logs and Settings around clearer management purposes.
+- Added the active router identity and connection state to the global header and removed duplicate router summary presentation.
+- Standardized shared typography, controls, tooltips, responsive card sizing and light/dark theme resources.
+- Reworked Settings → About with dynamic application version information, project resources, community acknowledgements and optional support links.
+
+### Devices, Wi-Fi and network
+
+- Refined the Clients & Devices inventory with current presence and attachment summaries, search, filtering, friendly names and device details.
+- Shared the full device details experience with Network Map and Wi-Fi map entry points, including supported device-specific AdGuard statistics.
+- Retained the Wi-Fi radial map, observed RSSI acquisition and iwinfo fallback; recommendations use measured information.
+- Improved Network Map device interaction and navigation, DHCP reservation-name resolution, and full-width network summary panels.
+- Combined GL.iNet and OpenWrt/LuCI forwarding-rule discovery where supported, with source coverage and independent rule controls.
+
+### Analytics and protection
+
+- Clarified live traffic rates, accumulated usage and capability-dependent historical statistics.
+- Consolidated DNS query monitoring into DNS & Protection → Query Log, preserving history, search, filters, details and current domain policy controls.
+- Retained filtering, blocked services and schedules while improving shared switch and tooltip presentation.
+- Coordinated AdGuard startup authentication and automatic recovery for transient failures without requiring an unchanged Settings Save.
+
+### Router & System and Activity & Logs
+
+- Grouped router overview, system monitoring, firmware, maintenance and specialist package information under Router & System.
+- Distinguished installed package inventory from package-index availability.
+- Consolidated application activity, notifications, maintenance and developer diagnostics into one Activity & Logs timeline with combined filters and display-only pause/resume.
+- Added sanitized startup diagnostics and tightened the canonical development launcher’s single-instance/path verification.
+
+### Community feedback and regression coverage
+
+- Added deterministic fixtures for device presence and attachment classification, reservation naming, forwarding discovery coverage, package capability states and independent Port Forwarding row controls.
+- Expanded regression harness coverage for AdGuard recovery, Activity filters, device navigation, data statistics, Network Health, Port Forwarding, plugin actions and VPN local coordination.
+- Exact Flint 2 / GL-MT6000 GL.iNet v4.9.1-op25 compatibility remains unverified unless tested on that environment.
+
+### Community & supporters
+
+- [**@gfondeur**](https://forum.gl-inet.com/u/gfondeur) — Project contribution and support.
+- [**@pokeefe0001**](https://forum.gl-inet.com/u/pokeefe0001) — Valuable community feedback, testing and support.
+- Thank you to both supporters and to the wider GL.iNet community for helping RouterPilot continue to grow.
+
+See [`release-notes-v3.0.0.md`](../release-notes-v3.0.0.md) for the full public testing notes and validation limitations.
+
+## 2.4.6
+
+### VPN and WireGuard reliability
+
+- Improved WireGuard operation-state handling, stale-operation protection, cancellation handling and authoritative post-operation reconciliation.
+- Added clearer incomplete-connection handling for the existing WireGuard handshake detector, including a recoverable `Connection did not complete` path when the detector has the required evidence.
+- Expanded safe VPN diagnostics, including the DEBUG-only sanitized Capture PIA State snapshot. No credentials, keys, endpoints, addresses or MAC values are exported.
+- Testing confirmed that an individual generated concrete configuration can fail through both RouterPilot and the stock GL.iNet client, while the same healthy configuration can connect through both. This release improves RouterPilot's lifecycle, verification, detection and recovery UX; it does not claim to diagnose an upstream provider-server handshake cause.
+
+### Private Internet Access server management
+
+- Added authoritative PIA-specific provider detection using safe GL.iNet provider metadata rather than development-router numeric IDs.
+- Added PIA Server Management with Refresh Servers, location selection, Apply, Apply & Connect and Regenerate VPN Server.
+- Apply resolves the current logical PIA target, generates once, reads fresh configuration metadata, assigns the fresh configuration while preserving Primary routing policy, verifies the assignment, and remains disconnected.
+- Apply & Connect runs the verified Apply lifecycle first and then uses the existing Connect path. It has no shortcut payload, automatic retry or automatic regeneration after a failed connection.
+- Regenerate VPN Server explicitly regenerates the same logical PIA location once, resolves and verifies the fresh configuration, reassigns Primary, and leaves the VPN disconnected for the user to connect.
+- Handles current provider hostname rotation and treats GL.iNet numeric provider configuration IDs as ephemeral transaction-local identifiers rather than durable server identity.
+- Refresh Servers is now the interactive catalogue gate: selector, Apply and Apply & Connect remain unavailable until a successful current-context refresh returns usable locations.
+- PIA management is hidden when PIA is absent or provider identity is ambiguous. Normal compatible VPN controls remain available for non-PIA configurations; advanced provider management is specifically validated for PIA.
+
+### Operational Devlog and diagnostics
+
+- Expanded the bounded, safe operational Devlog with application, router/authentication, RPC, Dashboard, VPN and PIA lifecycle events, timings, outcomes and operation identifiers where available.
+- Added safe RPC dispatch/completion visibility using only service, method, duration and outcome; request/response payloads are never logged automatically.
+- Suppressed repetitive `RpcConnection.Reuse existing RouterManager` noise while retaining useful connection lifecycle and individual RPC activity.
+- Devlog defence-in-depth redaction excludes passwords, provider credentials, sessions, tokens, cookies, WireGuard keys, peer keys, Wi-Fi credentials, MAC values, raw RPC data and DNS-query/client data.
+
+### Interface
+
+- Fixed theme-aware ComboBox presentation in Devlog Level/Category filters and PIA location selection, including popup background, item foreground, hover and selected states in both Dark and Light themes.
+
+### Validation
+
+- The corrected PIA lifecycle was compared directly with the stock GL.iNet PIA workflow on a real router without publishing private router or account data.
+
 ## 2.4.5
 
 ### SQM

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
 using RouterPilot.Models;
@@ -41,7 +42,6 @@ namespace RouterPilot.Views
         private readonly DashboardViewModel _viewModel;
         private readonly SettingsService _settingsService;
         private readonly NotificationService _notificationService;
-        private readonly NotificationCentreViewModel _notificationCentreViewModel;
         private readonly MaintenanceViewModel _maintenanceViewModel;
         private readonly AdGuardProtectionNotificationTracker _protectionNotificationTracker;
         private readonly RefreshCoordinator _refreshCoordinator;
@@ -55,6 +55,8 @@ namespace RouterPilot.Views
         private readonly IPublicIpService _publicIpService;
         private readonly INetworkHealthService _networkHealthService;
         private readonly NetworkHealthViewModel _networkHealthViewModel;
+        private NetworkView? _networkView;
+        private ProtectionView? _protectionView;
         private readonly IDataFreshnessService _dataFreshnessService;
         private readonly IMetricHistoryService _metricHistoryService;
         private readonly DataStatisticsViewModel _dataStatistics;
@@ -62,16 +64,20 @@ namespace RouterPilot.Views
         private readonly ClientProfileService _clientProfileService = new();
         private readonly SemaphoreSlim _routerManagerUsageGate = new(1, 1);
         private readonly object _refreshSync = new();
+        private readonly object _adGuardRecoverySync = new();
         private bool _refreshInProgress;
         private bool _trafficRefreshInProgress;
         private bool _initialFirmwareCheckScheduled;
         private readonly IRouterManagerProvider _routerManagerProvider;
+        private readonly IRouterPilotDevLog _devLog;
         private readonly ProtectionViewModel _protectionViewModel;
         private readonly IActiveRouterContext _activeRouter;
         private readonly IRouterSwitchCoordinator _routerSwitchCoordinator;
         private bool _routerOnline = true;
         private int _vpnNetworkContextRefreshQueued;
         private CancellationTokenSource? _resumeRecoveryCancellation;
+        private CancellationTokenSource? _adGuardRecoveryCancellation;
+        private Task? _adGuardRecoveryTask;
         private CancellationTokenSource? _dashboardRefreshCancellation;
         private long _resumeGeneration;
         private int _resumeRecoveryActive;
@@ -80,26 +86,18 @@ namespace RouterPilot.Views
         private bool? _observedInternetState;
         private bool _vpnStateObserved;
         private bool _automaticUpdateCheckStarted;
+        private bool _adGuardConnectionAttemptLogged;
+        private bool _adGuardUnavailableLogged;
+        private bool _adGuardAuthenticationFailureLogged;
 
         private readonly NetworkTrafficAccumulator _trafficAccumulator = new();
-
-        private readonly Brush _selectedNavigationBackground =
-            new SolidColorBrush(
-                Color.FromRgb(
-                    53,
-                    64,
-                    77));
-
-        private readonly Brush _unselectedNavigationForeground =
-            new SolidColorBrush(
-                Color.FromRgb(
-                    215,
-                    220,
-                    226));
 
         public DashboardWindow()
         {
             InitializeComponent();
+#if DEBUG
+            Title = "RouterPilot — DEVELOPMENT";
+#endif
 
             _viewModel = ((App)Application.Current).Services
                 .GetRequiredService<DashboardViewModel>();
@@ -118,14 +116,14 @@ namespace RouterPilot.Views
 
             _notificationService = ((App)Application.Current)
                 .Services.GetRequiredService<NotificationService>();
-            _notificationCentreViewModel = ((App)Application.Current)
-                .Services.GetRequiredService<NotificationCentreViewModel>();
             _maintenanceViewModel = ((App)Application.Current)
                 .Services.GetRequiredService<MaintenanceViewModel>();
             _protectionNotificationTracker = ((App)Application.Current)
                 .Services.GetRequiredService<AdGuardProtectionNotificationTracker>();
             _routerManagerProvider = ((App)Application.Current).Services
                 .GetRequiredService<IRouterManagerProvider>();
+            _devLog = ((App)Application.Current).Services
+                .GetRequiredService<IRouterPilotDevLog>();
             _protectionViewModel = ((App)Application.Current).Services
                 .GetRequiredService<ProtectionViewModel>();
             _activeRouter = ((App)Application.Current).Services
@@ -172,7 +170,6 @@ namespace RouterPilot.Views
             ApplyPublicIpResult(_publicIpService.Current);
             _viewModel.NetworkHealth = _networkHealthService.Current;
             _viewModel.NetworkHealthView = _networkHealthViewModel.Snapshot;
-            TimelineButton.DataContext = ((App)Application.Current).Services.GetRequiredService<TimelineService>();
             _viewModel.RouterFirmwareVersion = string.IsNullOrWhiteSpace(
                 _firmwareUpdateService.Current.CurrentVersion)
                 ? "-"
@@ -277,10 +274,14 @@ namespace RouterPilot.Views
         private async Task RefreshDashboard(
             CancellationToken cancellationToken = default)
         {
+            _devLog.Write(RouterPilotDevLogCategory.UI,
+                "Page.Enter page=Dashboard", RouterPilotDevLogLevel.Debug);
             cancellationToken.ThrowIfCancellationRequested();
 
             if (_refreshInProgress)
             {
+                _devLog.Write(RouterPilotDevLogCategory.Dashboard,
+                    "Refresh.Skipped reason=OperationAlreadyRunning", RouterPilotDevLogLevel.Debug);
                 return;
             }
 
@@ -293,6 +294,12 @@ namespace RouterPilot.Views
             cancellationToken = lifecycleCancellation.Token;
 
             _refreshInProgress = true;
+            _viewModel.IsDashboardRefreshing = true;
+            DataFreshnessService_Changed();
+            string operation = _devLog.CreateOperationId("DASH");
+            Stopwatch refreshTiming = Stopwatch.StartNew();
+            _devLog.Write(RouterPilotDevLogCategory.Dashboard, operation,
+                "Refresh.Start source=Automatic", RouterPilotDevLogLevel.Debug);
             long routerSession = _activeRouter.Version;
             long resumeGeneration = Volatile.Read(ref _resumeGeneration);
             bool routerCommunicationConfirmed = false;
@@ -343,6 +350,8 @@ namespace RouterPilot.Views
 
                 RouterInfo info =
                     await router.GetRouterInfoAsync();
+                _devLog.Write(RouterPilotDevLogCategory.Dashboard, operation,
+                    "RouterStatus.Read.Result", RouterPilotDevLogLevel.Trace);
 
                 cancellationToken.ThrowIfCancellationRequested();
                 ThrowIfRouterSessionChanged(routerSession);
@@ -494,11 +503,17 @@ namespace RouterPilot.Views
                     "Last refresh: " +
                     DateTime.Now.ToString(
                         "dd MMM yyyy HH:mm:ss");
+                _devLog.Write(RouterPilotDevLogCategory.Dashboard, operation,
+                    "Refresh.Completed", RouterPilotDevLogLevel.Debug,
+                    refreshTiming.ElapsedMilliseconds, "Success");
             }
             catch (OperationCanceledException)
                 when (cancellationToken.IsCancellationRequested || !IsCurrentRouterSession(routerSession) || resumeGeneration != Volatile.Read(ref _resumeGeneration))
             {
                 ResumeTrace("Dashboard refresh cancelled for lifecycle/recovery generation");
+                _devLog.Write(RouterPilotDevLogCategory.Dashboard, operation,
+                    "Refresh.Cancelled reason=LifecycleOrGenerationChanged", RouterPilotDevLogLevel.Debug,
+                    refreshTiming.ElapsedMilliseconds, "Cancelled");
             }
             catch (SshAuthenticationException)
             {
@@ -512,6 +527,9 @@ namespace RouterPilot.Views
             }
             catch (Exception ex)
             {
+                _devLog.Write(RouterPilotDevLogCategory.Dashboard, operation,
+                    $"Refresh.Failed reason={DiagnosticRedactor.FailureCategory(ex)}", RouterPilotDevLogLevel.Warn,
+                    refreshTiming.ElapsedMilliseconds, "Failed");
                 await ShowConnectionErrorAsync(
                     OperationFailurePolicy.UserMessage(
                         ex,
@@ -527,6 +545,8 @@ namespace RouterPilot.Views
                 }
 
                 _refreshInProgress = false;
+                _viewModel.IsDashboardRefreshing = false;
+                DataFreshnessService_Changed();
                 _viewModel.IsInitialising = false;
                 lock (_refreshSync)
                 {
@@ -565,6 +585,18 @@ namespace RouterPilot.Views
         {
             try
             {
+                if (_adGuardAvailabilityService.State is AdGuardAvailabilityState.Unavailable or AdGuardAvailabilityState.AuthenticationFailed)
+                {
+                    _viewModel.AdGuardAvailability = AdGuardAvailabilityState.Connecting;
+                    _adGuardAvailabilityService.SetState(AdGuardAvailabilityState.Connecting);
+                }
+                if (!_adGuardConnectionAttemptLogged)
+                {
+                    _adGuardConnectionAttemptLogged = true;
+                    _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                        "Initial connection verification started using the active router profile.",
+                        RouterPilotDevLogLevel.Info);
+                }
                 ResumeTrace("AdGuard recovery started");
                 AdGuardStatus serviceStatus = await router.GetAdGuardStatusAsync(cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -642,8 +674,26 @@ namespace RouterPilot.Views
                 if (failure is null)
                 {
                     ThrowIfResumeGenerationChanged(resumeGeneration);
+                    AdGuardAvailabilityState previousState = _adGuardAvailabilityService.State;
                     _viewModel.AdGuardAvailability = AdGuardAvailabilityState.Available;
                     _adGuardAvailabilityService.SetState(AdGuardAvailabilityState.Available);
+                    if (previousState != AdGuardAvailabilityState.Available)
+                    {
+                        _adGuardUnavailableLogged = false;
+                        _adGuardAuthenticationFailureLogged = false;
+                        _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                            "Authenticated connection verified; statistics, query log and protection probes succeeded.",
+                            RouterPilotDevLogLevel.Info);
+                        _ = _timelineService.AddAsync(new TimelineEvent
+                        {
+                            Category = TimelineCategory.AdGuard,
+                            EventType = TimelineEventType.AdGuardConnected,
+                            Title = "AdGuard Home connected",
+                            Message = "AdGuard Home authentication and service checks succeeded.",
+                            Severity = TimelineSeverity.Success,
+                            Source = "AdGuard Home",
+                        });
+                    }
                     ResumeTrace("AdGuard API probes succeeded; canonical state Available");
                     ResolveInitialAdGuardHealthPreference();
                     if (_adGuardMaintenanceStateService.State == AdGuardMaintenanceState.Failed)
@@ -669,28 +719,179 @@ namespace RouterPilot.Views
 
         private void MarkAdGuardUnavailable(AdGuardAvailabilityState state)
         {
+            AdGuardAvailabilityState previousState = _adGuardAvailabilityService.State;
             ResumeTrace($"AdGuard canonical state changed to {state}");
             _viewModel.AdGuardAvailability = state;
             _adGuardAvailabilityService.SetState(state);
             _viewModel.AdGuardRunning = false;
             _viewModel.ClearAdGuardStatistics();
+            if (state == AdGuardAvailabilityState.AuthenticationFailed && !_adGuardAuthenticationFailureLogged)
+            {
+                _adGuardAuthenticationFailureLogged = true;
+                _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                    "Connection verification failed: authentication rejected. Automatic retries stopped to avoid resubmitting rejected credentials.",
+                    RouterPilotDevLogLevel.Warn);
+            }
+            else if (state == AdGuardAvailabilityState.Unavailable && !_adGuardUnavailableLogged)
+            {
+                _adGuardUnavailableLogged = true;
+                _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                    "Connection verification failed: AdGuard Home is temporarily unavailable.",
+                    RouterPilotDevLogLevel.Debug);
+            }
+            if (previousState == AdGuardAvailabilityState.Available)
+            {
+                _ = _timelineService.AddAsync(new TimelineEvent
+                {
+                    Category = TimelineCategory.AdGuard,
+                    EventType = TimelineEventType.AdGuardDisconnected,
+                    Title = "AdGuard Home became unavailable",
+                    Message = "The latest authenticated connection check did not succeed.",
+                    Severity = TimelineSeverity.Warning,
+                    Source = "AdGuard Home"
+                });
+            }
+            if (AdGuardConnectionRecoveryPolicy.ShouldRetry(state))
+                StartAdGuardRecovery(Volatile.Read(ref _resumeGeneration));
+        }
+
+        private void StartAdGuardRecovery(long resumeGeneration)
+        {
+            if (!AdGuardConnectionRecoveryPolicy.ShouldRetry(_adGuardAvailabilityService.State) ||
+                !_viewModel.RouterConnected ||
+                Volatile.Read(ref _resumeRecoveryActive) != 0)
+                return;
+
+            lock (_adGuardRecoverySync)
+            {
+                if (_adGuardRecoveryTask is { IsCompleted: false })
+                    return;
+
+                _adGuardRecoveryCancellation?.Dispose();
+                _adGuardRecoveryCancellation = new CancellationTokenSource();
+                long routerSession = _activeRouter.Version;
+                _adGuardRecoveryTask = RecoverAdGuardConnectionAsync(
+                    routerSession,
+                    resumeGeneration,
+                    _adGuardRecoveryCancellation.Token);
+            }
+        }
+
+        private async Task RecoverAdGuardConnectionAsync(
+            long routerSession,
+            long resumeGeneration,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                    "Transient connection recovery scheduled with bounded backoff.",
+                    RouterPilotDevLogLevel.Info);
+
+                bool recovered = await AdGuardConnectionRecoveryPolicy.RunAsync(async (attempt, token) =>
+                {
+                    if (token.IsCancellationRequested ||
+                        !IsCurrentRouterSession(routerSession) ||
+                        resumeGeneration != Volatile.Read(ref _resumeGeneration) ||
+                        !IsLoaded)
+                        return AdGuardConnectionRecoveryPolicy.AttemptResult.Stop;
+
+                    if (!AdGuardConnectionRecoveryPolicy.ShouldRetry(_adGuardAvailabilityService.State))
+                        return AdGuardConnectionRecoveryPolicy.AttemptResult.Stop;
+
+                    _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                        $"Transient connection recovery attempt {attempt}/{AdGuardConnectionRecoveryPolicy.Delays.Count}.",
+                        RouterPilotDevLogLevel.Debug);
+                    _routerManagerProvider.Invalidate();
+                    bool executed = await _refreshCoordinator.RunWhenAvailableAsync(
+                        DashboardRefreshTask,
+                        token);
+
+                    if (_adGuardAvailabilityService.State == AdGuardAvailabilityState.Available)
+                    {
+                        _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                            $"Automatic connection recovery succeeded on attempt {attempt}.",
+                            RouterPilotDevLogLevel.Info);
+                        return AdGuardConnectionRecoveryPolicy.AttemptResult.Recovered;
+                    }
+
+                    if (!executed && token.IsCancellationRequested)
+                        return AdGuardConnectionRecoveryPolicy.AttemptResult.Stop;
+                    if (_adGuardAvailabilityService.State == AdGuardAvailabilityState.AuthenticationFailed ||
+                        _adGuardAvailabilityService.State == AdGuardAvailabilityState.NotConfigured)
+                        return AdGuardConnectionRecoveryPolicy.AttemptResult.Stop;
+                    return AdGuardConnectionRecoveryPolicy.AttemptResult.Retry;
+                }, cancellationToken);
+
+                if (!recovered && !cancellationToken.IsCancellationRequested)
+                    _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                        "Bounded automatic recovery attempts ended; the regular dashboard refresh will continue to monitor AdGuard Home.",
+                        RouterPilotDevLogLevel.Warn);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                    "Automatic connection recovery cancelled because the router context or application lifecycle changed.",
+                    RouterPilotDevLogLevel.Debug);
+            }
+            catch (Exception exception)
+            {
+                _devLog.Write(RouterPilotDevLogCategory.AdGuard,
+                    $"Automatic connection recovery stopped ({DiagnosticRedactor.FailureCategory(exception)}).",
+                    RouterPilotDevLogLevel.Warn);
+            }
+            finally
+            {
+                lock (_adGuardRecoverySync)
+                {
+                    if (_adGuardRecoveryCancellation?.Token == cancellationToken)
+                    {
+                        _adGuardRecoveryCancellation.Dispose();
+                        _adGuardRecoveryCancellation = null;
+                        _adGuardRecoveryTask = null;
+                    }
+                }
+            }
+        }
+
+        private Task CancelAdGuardRecoveryAsync()
+        {
+            Task? recovery;
+            lock (_adGuardRecoverySync)
+            {
+                _adGuardRecoveryCancellation?.Cancel();
+                recovery = _adGuardRecoveryTask;
+            }
+            return recovery ?? Task.CompletedTask;
         }
 
         private void RouterSwitchCoordinator_Switched(object? sender, RouterProfile profile)
         {
+            _ = CancelAdGuardRecoveryAsync();
             // Switches may originate from a modal saved-router window. Marshal
             // the UI reset, then wait for any old dashboard operation to leave
             // its usage gate before starting the normal one-shot refresh path.
             _ = Dispatcher.InvokeAsync(async () =>
             {
-                _firmwareUpdateService.ResetForRouterSession();
-                _viewModel.ClearMapSelection();
-                _healthSourcesReady = false;
-                _initialFirmwareCheckScheduled = false;
-                await ShowConnectionErrorAsync("Connecting to the selected router...", notifyConnectivityChange: false, clearPreviousData: true);
-                await _routerManagerUsageGate.WaitAsync();
-                _routerManagerUsageGate.Release();
-                await _refreshCoordinator.RunNowAsync(DashboardRefreshTask);
+                _viewModel.NotifyActiveRouterProfileChanged();
+                _viewModel.HeaderRouterConnecting = _viewModel.HasActiveRouterProfile;
+                try
+                {
+                    _firmwareUpdateService.ResetForRouterSession();
+                    _viewModel.ClearMapSelection();
+                    _viewModel.ClearWifiRadiosForRouterSwitch();
+                    _viewModel.WifiRefreshError = string.Empty;
+                    _healthSourcesReady = false;
+                    _initialFirmwareCheckScheduled = false;
+                    await ShowConnectionErrorAsync("Connecting to the selected router...", notifyConnectivityChange: false, clearPreviousData: true);
+                    await _routerManagerUsageGate.WaitAsync();
+                    _routerManagerUsageGate.Release();
+                    await _refreshCoordinator.RunNowAsync(DashboardRefreshTask);
+                }
+                finally
+                {
+                    _viewModel.HeaderRouterConnecting = false;
+                }
             });
         }
 
@@ -802,7 +1003,7 @@ namespace RouterPilot.Views
 
                 Debug.Assert(wifiRadios.Count > 0);
                 _viewModel.UpdateWifiRadios(wifiRadios);
-                SeedClientInventoryFromWifi(wifiRadios);
+                SeedClientInventoryFromWifi(wifiRadios, _activeRouter.CurrentProfileId, routerSession);
                 _dataFreshnessService.MarkSuccess(WifiFreshnessSource);
                 _viewModel.WifiRefreshError = string.Empty;
                 Debug.WriteLine(
@@ -916,7 +1117,10 @@ namespace RouterPilot.Views
             _trafficAccumulator.Reset();
         }
 
-        private static void SeedClientInventoryFromWifi(IEnumerable<WifiRadioInfo> radios)
+        private static void SeedClientInventoryFromWifi(
+            IEnumerable<WifiRadioInfo> radios,
+            string routerProfileId,
+            long contextVersion)
         {
             var observedClients = radios.SelectMany(radio => radio.Clients.Select(client => new
             {
@@ -942,7 +1146,7 @@ namespace RouterPilot.Views
 
             ((App)Application.Current).Services
                 .GetRequiredService<ClientInventoryState>()
-                .AddMissing(observedClients);
+                .AddMissing(observedClients, routerProfileId, contextVersion);
         }
 
         private void UpdateNetworkTraffic(
@@ -983,6 +1187,9 @@ namespace RouterPilot.Views
                 await RefreshPublicIpAsync(forceRefresh: true, CancellationToken.None);
             }
         }
+
+        public Task RefreshAfterSettingsSavedAsync() =>
+            _refreshCoordinator.RunWhenAvailableAsync(DashboardRefreshTask);
 
         private void DashboardWindow_StateChanged(
             object? sender,
@@ -1261,15 +1468,18 @@ namespace RouterPilot.Views
             }
         }
 
-        public Task PrepareForShutdownAsync()
+        public async Task PrepareForShutdownAsync()
         {
             Interlocked.Exchange(ref _resumeRecoveryActive, 0);
             _resumeRecoveryCancellation?.Cancel();
+            Task adGuardRecovery = CancelAdGuardRecoveryAsync();
             lock (_refreshSync)
             {
                 _dashboardRefreshCancellation?.Cancel();
             }
-            return _refreshCoordinator.DisposeAsync().AsTask();
+            try { await adGuardRecovery; }
+            catch { /* Recovery is best-effort during shutdown. */ }
+            await _refreshCoordinator.DisposeAsync();
         }
 
         private async void Refresh_Click(
@@ -1331,8 +1541,16 @@ namespace RouterPilot.Views
                     Analytics_Click(this, new RoutedEventArgs());
                     break;
 
+                case "timeline":
+                    Timeline_Click(this, new RoutedEventArgs());
+                    break;
+
                 case "network-health":
-                    NavigateToNetworkSection("health");
+                    Overview_Click(this, new RoutedEventArgs());
+                    break;
+
+                case "notifications":
+                    Notification_Click(this, new RoutedEventArgs());
                     break;
 
                 case "maintenance-firmware":
@@ -1356,8 +1574,12 @@ namespace RouterPilot.Views
                     NavigateToNetworkSection(target);
                     break;
 
+                case "port-forward":
+                    NavigateToNetworkSection("port-forward");
+                    break;
+
                 case "health":
-                    NavigateToNetworkSection("health");
+                    Overview_Click(this, new RoutedEventArgs());
                     break;
 
                 case "network":
@@ -1369,33 +1591,20 @@ namespace RouterPilot.Views
             }
         }
 
-        public void NavigateToDnsActivity()
+        public void NavigateToProtectionQueryLog(string? domain = null, string? clientAddress = null)
         {
-            PageContent.Content = new LogsView();
-            SelectNavigationButton(LogsButton);
-        }
-
-        public void NavigateToDnsActivityForDomain(
-            string? domain)
-        {
-            LogsView logsView =
-                PageContent.Content as LogsView ??
-                new LogsView();
-
-            if (!string.IsNullOrWhiteSpace(domain))
-            {
-                logsView.ApplyDomainFilter(domain);
-            }
-
-            PageContent.Content = logsView;
-            SelectNavigationButton(LogsButton);
+            ProtectionView view = _protectionView ??= new ProtectionView();
+            view.NavigateToQueryLog(domain, clientAddress);
+            PageContent.Content = view;
+            SelectNavigationButton(ProtectionButton);
         }
 
         public void NavigateToNetworkSection(string section)
         {
-            NetworkView network = PageContent.Content as NetworkView ?? new NetworkView();
+            NetworkView network = _networkView ??= new NetworkView();
             PageContent.Content = network;
-            SelectNavigationButton(NetworkButton);
+            bool wifiDestination = section is "wifi" or "wireless-networks" or "radios";
+            SelectNavigationButton(wifiDestination ? WifiButton : NetworkButton);
             network.NavigateToSection(section);
         }
 
@@ -1462,21 +1671,26 @@ namespace RouterPilot.Views
                 case "protection": Protection_Click(this, new RoutedEventArgs()); break;
                 case "analytics": Analytics_Click(this, new RoutedEventArgs()); break;
                 case "timeline": Timeline_Click(this, new RoutedEventArgs()); break;
+                case "activity-notifications": NavigateToActivity("Notifications"); break;
+                case "activity-dev": NavigateToActivity("Dev only"); break;
+                case "activity-system": NavigateToActivity("All activity", "Router & System"); break;
                 case "maintenance": Maintenance_Click(this, new RoutedEventArgs()); break;
                 case "maintenance-overview": NavigateToMaintenanceTab(MaintenanceTab.Overview); break;
                 case "maintenance-health": NavigateToMaintenanceTab(MaintenanceTab.Health); break;
                 case "maintenance-snapshots": NavigateToMaintenanceTab(MaintenanceTab.Snapshots); break;
                 case "maintenance-firmware":
                 case "router-firmware": NavigateToRouterFirmware(); break;
-                case "maintenance-logs": NavigateToMaintenanceTab(MaintenanceTab.LogsEvents); break;
+                case "maintenance-logs": NavigateToActivity("All activity", "Maintenance"); break;
                 case "maintenance-reports": NavigateToMaintenanceTab(MaintenanceTab.Reports); break;
                 case "maintenance-support": NavigateToMaintenanceTab(MaintenanceTab.Support); break;
                 case "about": About_Click(this, new RoutedEventArgs()); break;
                 case "router-logs": NavigateToRouterLogs(); break;
                 case "settings": NavigationSettings_Click(this, new RoutedEventArgs()); break;
-                case "health": NavigateToHealthTarget("network"); break;
+                case "health": NavigateToHealthTarget("overview"); break;
+                case "network": Network_Click(this, new RoutedEventArgs()); break;
+                case "network-map": NavigateToNetworkSection("map"); break;
                 case "vpn": Vpn_Click(this, new RoutedEventArgs()); break;
-                case "wifi": case "dhcp": case "port-forward":
+                case "wifi": case "wireless-networks": case "radios": case "dhcp": case "port-forward":
                     NavigateToNetworkSection(result.NavigationTarget);
                     var network = (NetworkView)PageContent.Content;
                     if (result.NavigationTarget == "dhcp" &&
@@ -1529,6 +1743,28 @@ namespace RouterPilot.Views
             return OpenClientDetailsForNavigationTarget(target);
         }
 
+        /// <summary>Navigates from a live map observation to the corresponding Clients entry and its details.</summary>
+        public async Task<bool> NavigateToClientAndOpenDetailsAsync(string? deviceIdentity)
+        {
+            string profileId = _activeRouter.CurrentProfileId;
+            long contextVersion = _activeRouter.Version;
+            string macKey = ClientIdentity.NormalizeMac(deviceIdentity);
+            if (!ClientIdentity.IsMacKey(macKey)) return false;
+
+            // Network Map also contains current DHCP lease observations. Those
+            // are authoritative device identities, but they are not necessarily
+            // present in the session-level Wi-Fi/client snapshot. Resolve the
+            // MAC again against the Clients page's fresh combined inventory.
+            if (_activeRouter.Version != contextVersion ||
+                !string.Equals(_activeRouter.CurrentProfileId, profileId, StringComparison.Ordinal))
+                return false;
+
+            var clientsView = new ClientsView();
+            PageContent.Content = clientsView;
+            SelectNavigationButton(ClientsButton);
+            return await clientsView.SelectDeviceAndOpenDetailsAsync(macKey, profileId, contextVersion);
+        }
+
         private bool OpenClientDetailsForNavigationTarget(ClientDetailsNavigationTarget? target)
         {
             if (target?.LiveClient is ClientInfo liveClient)
@@ -1558,8 +1794,7 @@ namespace RouterPilot.Views
             object sender,
             RoutedEventArgs e)
         {
-            PageContent.Content =
-                new ProtectionView();
+            PageContent.Content = _protectionView ??= new ProtectionView();
 
             SelectNavigationButton(
                 ProtectionButton);
@@ -1584,11 +1819,12 @@ namespace RouterPilot.Views
             object sender,
             RoutedEventArgs e)
         {
-            PageContent.Content =
-                new NetworkView();
+            NavigateToNetworkSection("network");
+        }
 
-            SelectNavigationButton(
-                NetworkButton);
+        private void Wifi_Click(object sender, RoutedEventArgs e)
+        {
+            NavigateToNetworkSection("wifi");
         }
 
         private void Router_Click(object sender, RoutedEventArgs e)
@@ -1601,12 +1837,6 @@ namespace RouterPilot.Views
         {
             PageContent.Content = new VpnView();
             SelectNavigationButton(VpnButton);
-        }
-
-        private void Applications_Click(object sender, RoutedEventArgs e)
-        {
-            PageContent.Content = new PluginPackagesView();
-            SelectNavigationButton(ApplicationsButton);
         }
 
         private void Maintenance_Click(
@@ -1640,17 +1870,6 @@ namespace RouterPilot.Views
             SelectNavigationButton(ClientsButton);
         }
 
-        private void Logs_Click(
-            object sender,
-            RoutedEventArgs e)
-        {
-            PageContent.Content =
-                new LogsView();
-
-            SelectNavigationButton(
-                LogsButton);
-        }
-
         private void Timeline_Click(
             object sender,
             RoutedEventArgs e)
@@ -1659,25 +1878,49 @@ namespace RouterPilot.Views
             SelectNavigationButton(TimelineButton);
         }
 
+        public void NavigateToActivity(string? quickFilter = null, string? category = null)
+        {
+            TimelineView activity = new();
+            activity.ApplyFilters(quickFilter, category);
+            PageContent.Content = activity;
+            SelectNavigationButton(TimelineButton);
+        }
+
         private void Search_Click(
             object sender,
             RoutedEventArgs e)
         {
-            PageContent.Content =
-                new GlobalSearchView();
+            OpenGlobalSearch();
+        }
 
-            SelectNavigationButton(
-                SearchButton);
+        private void OpenGlobalSearch()
+        {
+            var search = new GlobalSearchView();
+            PageContent.Content = search;
+            SelectNavigationButton(SearchButton);
+            _ = Dispatcher.BeginInvoke(search.FocusSearch, System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        public void CloseGlobalSearch()
+        {
+            if (PageContent.Content is GlobalSearchView)
+                Overview_Click(this, new RoutedEventArgs());
+        }
+
+        private void DashboardWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.K && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                OpenGlobalSearch();
+                e.Handled = true;
+            }
         }
 
         private void Notification_Click(
             object sender,
             RoutedEventArgs e)
         {
-            PageContent.Content =
-                new NotificationCentreView(_notificationCentreViewModel);
-
-            SelectNavigationButton(NotificationButton);
+            NavigateToActivity("Notifications");
         }
 
         private void NavigationSettings_Click(
@@ -1708,14 +1951,12 @@ namespace RouterPilot.Views
                 ProtectionButton,
                 AnalyticsButton,
                 NetworkButton,
+                WifiButton,
                 RouterButton,
                 VpnButton,
-                ApplicationsButton,
                 MaintenanceButton,
                 ClientsButton,
-                LogsButton,
                 TimelineButton,
-                NotificationButton,
                 SearchButton,
                 NavigationSettingsButton,
                 AboutButton
@@ -1728,14 +1969,15 @@ namespace RouterPilot.Views
 
                 button.Background =
                     isSelected
-                        ? _selectedNavigationBackground
+                        ? TryFindResource("Brush.PrimarySubtle") as Brush ?? Brushes.Transparent
                         : Brushes.Transparent;
 
                 button.Foreground =
                     isSelected
-                        ? Brushes.White
-                        : _unselectedNavigationForeground;
+                        ? TryFindResource("Brush.TextPrimary") as Brush ?? Brushes.Black
+                        : TryFindResource("Brush.TextSecondary") as Brush ?? Brushes.Gray;
             }
+
         }
 
         private void ProtectionStateNotifier_StateChanged(
@@ -1804,6 +2046,7 @@ namespace RouterPilot.Views
         {
             if (e.Mode == PowerModes.Suspend)
             {
+                _ = CancelAdGuardRecoveryAsync();
                 _protectionViewModel.InvalidateTransientConnectionState();
                 Interlocked.Increment(ref _resumeGeneration);
                 Interlocked.Exchange(ref _resumeRecoveryActive, 0);
@@ -1819,6 +2062,7 @@ namespace RouterPilot.Views
                 return;
             }
             if (e.Mode != PowerModes.Resume) return;
+            _ = CancelAdGuardRecoveryAsync();
             _protectionViewModel.InvalidateTransientConnectionState();
             long generation = Interlocked.Increment(ref _resumeGeneration);
             _dataFreshnessService.BeginReestablishmentWindow(ResumeRecoveryPolicy.MaximumRecoveryWindow);
@@ -2142,26 +2386,38 @@ namespace RouterPilot.Views
         {
             void Apply()
             {
-                DataFreshnessInfo router = _dataFreshnessService.Get(RouterFreshnessSource);
-                _viewModel.DataFreshnessFooter = router.State switch
+                IReadOnlyList<DataFreshnessInfo> sources = _dataFreshnessService.GetAll();
+                DataFreshnessState state = sources.Any(source => source.State == DataFreshnessState.Stale)
+                    ? DataFreshnessState.Stale
+                    : _viewModel.IsDashboardRefreshing
+                        ? DataFreshnessState.Loading
+                        : sources.Count == 0 || sources.Any(source => source.State is DataFreshnessState.Unavailable or DataFreshnessState.Loading)
+                            ? DataFreshnessState.Unavailable
+                            : DataFreshnessState.Fresh;
+
+                _viewModel.DataFreshnessFooter = state switch
                 {
-                    DataFreshnessState.Fresh => "Updated " + FormatFreshnessAge(router.LastSuccessUtc) + " ago",
-                    DataFreshnessState.Stale => "Stale • " + FormatFreshnessAge(router.LastSuccessUtc),
-                    DataFreshnessState.Unavailable => "Data unavailable",
-                    _ => "Loading data"
+                    DataFreshnessState.Fresh => "Updated " + FormatFreshnessAge(sources.Min(source => source.LastSuccessUtc)) + " ago",
+                    DataFreshnessState.Stale => "Some data is stale",
+                    DataFreshnessState.Unavailable => sources.Count == 0 ? "Not yet observed" : "Refresh incomplete",
+                    _ => "Refreshing…"
                 };
-                _viewModel.DataFreshnessColour = RouterPilotStatusPresentation.Colour(router.State switch
+                _viewModel.DataFreshnessColour = RouterPilotStatusPresentation.Colour(state switch
                 {
                     DataFreshnessState.Fresh => RouterPilotStatus.Active,
-                    DataFreshnessState.Stale => RouterPilotStatus.Pending,
-                    DataFreshnessState.Unavailable => RouterPilotStatus.Error,
-                    _ => RouterPilotStatus.Pending
+                    DataFreshnessState.Stale or DataFreshnessState.Loading => RouterPilotStatus.Pending,
+                    _ => RouterPilotStatus.NotAvailable
                 });
+                _viewModel.DataFreshnessTooltip = sources.Count == 0
+                    ? "No subsystem refresh results have been recorded."
+                    : string.Join(Environment.NewLine, sources.Select(source =>
+                        $"{source.Source}: {source.State}" + (source.LastSuccessUtc is DateTimeOffset success
+                            ? $" · updated {FormatFreshnessAge(success)}{(FormatFreshnessAge(success) == "just now" ? string.Empty : " ago")}"
+                            : string.Empty)));
                 if (_healthSourcesReady) EvaluateNetworkHealth();
             }
             if (Dispatcher.CheckAccess()) Apply(); else _ = Dispatcher.InvokeAsync(Apply);
         }
-
         private static string FormatFreshnessAge(DateTimeOffset? timestamp)
         {
             if (timestamp is null) return "unknown";

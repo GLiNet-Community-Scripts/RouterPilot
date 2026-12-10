@@ -6,7 +6,7 @@
         Width="450"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterScreen"
-        Background="#F3F5F7">
+        Background="{DynamicResource Brush.WindowBackground}">
 
     <Grid Margin="25">
 
@@ -23,11 +23,9 @@
 
         <!-- Title -->
 
-        <TextBlock
-            Text="GL.iNet Connection Settings"
-            FontSize="24"
-            FontWeight="Bold"
-            Margin="0,0,0,25"/>
+        <TextBlock Style="{DynamicResource Text.PageTitle}"
+                   Text="GL.iNet Connection Settings"
+                   Margin="0,0,0,25"/>
 
         <!-- Router IP -->
 

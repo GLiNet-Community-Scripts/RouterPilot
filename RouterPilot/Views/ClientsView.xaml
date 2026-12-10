@@ -26,13 +26,13 @@
             </Grid.ColumnDefinitions>
             <StackPanel>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Style="{DynamicResource Text.PageTitle}" Text="Clients"/>
+                    <TextBlock Style="{DynamicResource Text.PageTitle}" Text="Devices"/>
                     <TextBlock Margin="12,5,0,0" Style="{DynamicResource Text.Secondary}"
                                FontSize="13" FontWeight="SemiBold"
                                Text="{Binding ClientModeLabel}"/>
                 </StackPanel>
             <TextBlock Margin="0,8,0,0" Style="{DynamicResource Text.Secondary}"
-                       Text="Connected devices, identity and DNS activity"/>
+                       Text="Current devices, connection context and the details that matter"/>
             </StackPanel>
             <TextBlock Grid.Column="1" Margin="16,5,0,0"
                        HorizontalAlignment="Right" VerticalAlignment="Center"
@@ -46,13 +46,33 @@
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="12"/>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="12"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="8"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="6"/>
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <Grid x:Name="FindSortWide">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Style="{DynamicResource Text.SectionTitle}" Text="Devices on your network"/>
+                            <TextBlock Margin="0,4,0,0" Style="{DynamicResource Text.Secondary}" Text="{Binding CurrentDeviceSummary}"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center" Style="{DynamicResource Text.Muted}" Text="Current accepted inventory"/>
+                    </Grid>
+                    <WrapPanel Margin="0,14,0,0">
+                        <Border MinWidth="112" Margin="0,0,10,8" Padding="12,9" Background="{DynamicResource Brush.SurfaceMuted}" BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1" CornerRadius="9"><StackPanel><TextBlock Style="{DynamicResource Text.CardCaption}" Text="ONLINE"/><TextBlock Margin="0,3,0,0" FontSize="18" FontWeight="SemiBold" Text="{Binding OnlineDeviceCountDisplay, Mode=OneWay}"/></StackPanel></Border>
+                        <Border MinWidth="96" Margin="0,0,10,8" Padding="12,9" Background="{DynamicResource Brush.SurfaceMuted}" BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1" CornerRadius="9"><StackPanel><TextBlock Style="{DynamicResource Text.CardCaption}" Text="WI-FI"/><TextBlock Margin="0,3,0,0" FontSize="18" FontWeight="SemiBold" Text="{Binding WifiDeviceCountDisplay, Mode=OneWay}"/></StackPanel></Border>
+                        <Border MinWidth="96" Margin="0,0,10,8" Padding="12,9" Background="{DynamicResource Brush.SurfaceMuted}" BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1" CornerRadius="9"><StackPanel><TextBlock Style="{DynamicResource Text.CardCaption}" Text="WIRED"/><TextBlock Margin="0,3,0,0" FontSize="18" FontWeight="SemiBold" Text="{Binding EthernetDeviceCountDisplay, Mode=OneWay}"/></StackPanel></Border>
+                        <Border MinWidth="100" Margin="0,0,10,8" Padding="12,9" Background="{DynamicResource Brush.SurfaceMuted}" BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1" CornerRadius="9"><StackPanel><TextBlock Style="{DynamicResource Text.CardCaption}" Text="UNKNOWN"/><TextBlock Margin="0,3,0,0" FontSize="18" FontWeight="SemiBold" Text="{Binding UnknownConnectionDeviceCountDisplay, Mode=OneWay}"/></StackPanel></Border>
+                        <Border MinWidth="108" Margin="0,0,10,8" Padding="12,9" Background="{DynamicResource Brush.WarningSubtle}" BorderBrush="{DynamicResource Brush.Warning}" BorderThickness="1" CornerRadius="9"><StackPanel><TextBlock Style="{DynamicResource Text.CardCaption}" Text="TO REVIEW"/><TextBlock Margin="0,3,0,0" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource Brush.Warning}" Text="{Binding ReviewDeviceCountDisplay, Mode=OneWay}"/></StackPanel></Border>
+                    </WrapPanel>
+                </StackPanel>
+
+                <Grid Grid.Row="2" x:Name="FindSortWide">
                     <Grid.Style>
                         <Style TargetType="Grid">
                             <Style.Triggers>
@@ -112,7 +132,7 @@
                 </Grid>
 
                 <!-- At narrow widths this is allowed to wrap as whole controls rather than compressing the search box. -->
-                <WrapPanel x:Name="FindSortNarrow">
+                <WrapPanel Grid.Row="2" x:Name="FindSortNarrow">
                     <WrapPanel.Style>
                         <Style TargetType="WrapPanel">
                             <Setter Property="Visibility" Value="Collapsed"/>
@@ -139,7 +159,7 @@
                 </WrapPanel>
 
                 <!-- Actions are deliberately separate from the presentation preference. -->
-                <WrapPanel Grid.Row="2" VerticalAlignment="Center">
+                <WrapPanel Grid.Row="4" VerticalAlignment="Center">
                         <Button Height="36" Margin="0,0,8,0" Padding="16,6"
                                 Style="{DynamicResource Button.Secondary}"
                                 Command="{Binding LoadClientsCommand}"
@@ -163,7 +183,7 @@
                 </WrapPanel>
 
                 <!-- Naming is a compact preference row, never mixed with filters. -->
-                <Grid Grid.Row="4">
+                <Grid Grid.Row="6">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="18"/>
@@ -188,7 +208,7 @@
                 </Grid>
 
                 <!-- Filters intentionally share one dedicated, naturally wrapping row. -->
-                <WrapPanel Grid.Row="6" VerticalAlignment="Center">
+                <WrapPanel Grid.Row="8" VerticalAlignment="Center">
                         <CheckBox Margin="0,0,18,0"
                                   VerticalAlignment="Center"
                                   FontWeight="SemiBold"
@@ -224,7 +244,7 @@
             <StackPanel>
                 <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock FontSize="15" FontWeight="SemiBold" Text="New devices"/>
+                    <TextBlock Style="{DynamicResource Text.SectionTitle}" Text="New devices"/>
                     <TextBlock Grid.Column="1" Style="{DynamicResource Text.Secondary}" Text="{Binding NewDevices.Count, StringFormat={}{0} awaiting review}"/>
                 </Grid>
                 <ItemsControl Margin="0,10,0,0" ItemsSource="{Binding NewDevices}">
@@ -457,7 +477,7 @@
                                     <Separator />
                                     <MenuItem Header="Ping" Click="ContextPing_Click" />
                                     <MenuItem Header="Traceroute" Click="ContextTraceroute_Click" />
-                                    <MenuItem Header="View DNS Activity" Click="ContextDnsActivity_Click" />
+                                    <MenuItem Header="View DNS queries" Click="ContextDnsQueries_Click" />
                                     <Separator />
                                     <MenuItem Header="Favourite / Remove Favourite" Click="ContextFavorite_Click" />
                                     <MenuItem Header="Edit Profile" Click="ContextEditProfile_Click" />
@@ -502,6 +522,23 @@
                                         <TextBlock Margin="0,3,0,0"
                                                    Foreground="{DynamicResource Brush.TextSecondary}"
                                                    Text="{Binding IpAddress}"/>
+                                        <TextBlock Margin="0,3,0,0"
+                                                   Foreground="{DynamicResource Brush.TextSecondary}"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Text="{Binding NameSource, StringFormat=Name from: {0}}">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding NameSource}" Value="Unknown">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding NameSource}" Value="">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </StackPanel>
 
                                     <Button Grid.Column="2"
@@ -643,9 +680,9 @@
                 </StackPanel.Style>
                 <TextBlock Style="{StaticResource Icon.EmptyState}" Text="&#xE716;"/>
                 <TextBlock Margin="0,12,0,0" Style="{StaticResource Text.EmptyStateTitle}"
-                           Text="No connected clients"/>
+                           Text="{Binding ClientEmptyTitle}"/>
                 <TextBlock Style="{StaticResource Text.EmptyStateMessage}"
-                           Text="Connected devices will appear here after the next refresh."/>
+                           Text="{Binding ClientEmptyMessage}"/>
             </StackPanel>
             </Grid>
         </Border>

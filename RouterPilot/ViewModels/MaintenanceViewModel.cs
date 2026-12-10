@@ -55,6 +55,7 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         IActiveRouterContext activeRouter,
         IRouterSwitchCoordinator routerSwitch)
     {
+        ThemeService.ThemeChanged += ThemeChanged;
         _operations = operations;
         _backupRestoreService = backupRestoreService;
         _historyService = historyService;
@@ -87,11 +88,32 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         UpdateActionHistory();
     }
 
+    private void ThemeChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(FirmwareStatusColour));
+        OnPropertyChanged(nameof(HealthSummaryColour));
+        OnPropertyChanged(nameof(WifiStatusColour));
+        UpdateActionHistory();
+    }
+
     public DashboardViewModel Dashboard => _dashboard;
 
     public ReadOnlyObservableCollection<MaintenanceHistoryEntry> History { get; }
 
     public ObservableCollection<MaintenanceActionItem> Actions { get; }
+
+    // Keep safe, informational tools ahead of controls that can interrupt a service.
+    // The underlying action collection and execution semantics remain unchanged.
+    public IEnumerable<MaintenanceActionItem> RoutineActions => Actions.Where(action =>
+        action.Action is MaintenanceAction.RefreshAll or MaintenanceAction.RunDiagnostics or MaintenanceAction.BackupDiagnostics);
+
+    public MaintenanceActionItem RouterRestartAction => Actions.First(action => action.Action == MaintenanceAction.RebootRouter);
+
+    public IEnumerable<MaintenanceActionItem> SecondaryRoutineActions => Actions.Where(action =>
+        action.Action is MaintenanceAction.RefreshAll or MaintenanceAction.BackupDiagnostics);
+
+    public IEnumerable<MaintenanceActionItem> ServiceActions => Actions.Where(action =>
+        action.Action is MaintenanceAction.RestartWifi or MaintenanceAction.RestartAdGuard or MaintenanceAction.ReconnectWan or MaintenanceAction.RebootRouter);
     public ObservableCollection<DiagnosticCheck> DiagnosticChecks { get; } = new();
     public string DiagnosticsStatus { get; private set; } = "No diagnostic run in this session.";
     public bool IsDiagnosticsRunning { get; private set; }
@@ -268,6 +290,8 @@ public sealed partial class MaintenanceViewModel : ObservableObject
     public AdGuardHomeMaintenanceSnapshot AdGuardHomeMaintenance => _adGuardHomeMaintenanceService.Current;
     public string AdGuardHomeInstalledVersion => AdGuardHomeMaintenance.InstalledVersion ?? RouterPilotStatusPresentation.NotAvailable;
     public string AdGuardHomeLatestStableVersion => AdGuardHomeMaintenance.LatestStableVersion ?? RouterPilotStatusPresentation.NotAvailable;
+    public string AdGuardHomeLatestVersionLabel => AdGuardHomeMaintenance.ReleaseChannel == AdGuardHomeReleaseChannel.Beta ? "LATEST BETA" : "LATEST STABLE";
+    public bool IsAdGuardHomePrerelease => AdGuardHomeMaintenance.ReleaseChannel == AdGuardHomeReleaseChannel.Beta;
     public string AdGuardHomeServiceState => AdGuardHomeMaintenance.ServiceRunning switch { true => "Running", false => "Stopped", _ => RouterPilotStatusPresentation.NotAvailable };
     public string AdGuardHomeUpdateStatus => AdGuardHomeMaintenance.UpdateStatus switch
     {
@@ -297,7 +321,24 @@ public sealed partial class MaintenanceViewModel : ObservableObject
     public string AdGuardHomeRecoveryStatus { get; private set; } = "Recovery state has not been checked in this session.";
     public TailscaleMaintenanceSnapshot TailscaleMaintenance => _tailscaleMaintenanceService.Current;
     public string TailscaleInstalledVersion => TailscaleMaintenance.InstalledVersion ?? RouterPilotStatusPresentation.NotAvailable;
+    public string TailscaleInstalledDaemonBinaryVersion => TailscaleMaintenance.InstalledDaemonBinaryVersion ?? RouterPilotStatusPresentation.NotAvailable;
     public string TailscaleLatestStableVersion => TailscaleMaintenance.LatestStableVersion ?? RouterPilotStatusPresentation.NotAvailable;
+    public string TailscaleCommunityUpdaterVersion => TailscaleMaintenance.CommunityUpdaterVersion ?? RouterPilotStatusPresentation.NotAvailable;
+    public string TailscaleRunningDaemonVersion => TailscaleMaintenance.ServiceState == TailscaleState.Stopped
+        ? "Not running"
+        : TailscaleMaintenance.RunningDaemonVersion ?? RouterPilotStatusPresentation.NotAvailable;
+    public string TailscaleVersionIntegrityWarning => TailscaleMaintenance.VersionIntegrityWarning ?? string.Empty;
+    public bool IsTailscaleCliUpToDate => TailscaleMaintenance.UpdateStatus is
+        RouterPilot.Models.TailscaleUpdateStatus.UpToDate or RouterPilot.Models.TailscaleUpdateStatus.CommunityUpdaterBehindOfficial;
+    public bool IsTailscaleCliAndDaemonUpToDate => IsTailscaleCliUpToDate &&
+        TailscaleMaintenanceService.CompareUpdaterVersions(TailscaleMaintenance.InstalledVersion, TailscaleMaintenance.CommunityUpdaterVersion, out int cliComparison) && cliComparison >= 0 &&
+        TailscaleMaintenanceService.CompareUpdaterVersions(TailscaleMaintenance.InstalledDaemonBinaryVersion, TailscaleMaintenance.CommunityUpdaterVersion, out int binaryComparison) && binaryComparison >= 0 &&
+        TailscaleMaintenanceService.CompareUpdaterVersions(TailscaleMaintenance.InstalledVersion, TailscaleMaintenance.InstalledDaemonBinaryVersion, out int cliBinaryComparison) && cliBinaryComparison == 0;
+    public bool IsTailscaleOfficialReleaseNewer =>
+        TailscaleMaintenance.UpdateStatus == RouterPilot.Models.TailscaleUpdateStatus.CommunityUpdaterBehindOfficial;
+    public string TailscaleOfficialReleaseNotice => IsTailscaleOfficialReleaseNewer
+        ? "A newer official Tailscale release is available. Awaiting a corresponding Admon community build."
+        : string.Empty;
     public string TailscaleServiceState => TailscaleMaintenance.ServiceState switch
     {
         TailscaleState.Connected => "Running",
@@ -306,11 +347,16 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         TailscaleState.NotInstalled => "Not installed",
         _ => RouterPilotStatusPresentation.NotAvailable
     };
-    public string TailscaleUpdateStatus => TailscaleMaintenance.UpdateStatus switch
+    public string TailscaleUpdateStatus => IsTailscaleCliUpToDate
+        ? IsTailscaleCliAndDaemonUpToDate
+            ? "Installed CLI and daemon are up to date"
+            : "Installed CLI is up to date"
+        : TailscaleMaintenance.UpdateStatus switch
     {
         RouterPilot.Models.TailscaleUpdateStatus.Checking => "Checking…",
-        RouterPilot.Models.TailscaleUpdateStatus.UpdateAvailable => "Update available",
-        RouterPilot.Models.TailscaleUpdateStatus.UpToDate => "Up to date",
+        RouterPilot.Models.TailscaleUpdateStatus.UpdateAvailable => "Update available from community updater",
+        RouterPilot.Models.TailscaleUpdateStatus.InstallationFailed => "Update not installed; previous version remains",
+        RouterPilot.Models.TailscaleUpdateStatus.InstallationUnverified => "Installed or running version could not be verified",
         RouterPilot.Models.TailscaleUpdateStatus.Unavailable => "Unable to determine",
         _ => "Not checked"
     };
@@ -670,6 +716,18 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         OnTailscaleMaintenanceChanged();
     }
 
+    public async Task CheckTailscaleAfterUpdaterAsync(MaintenanceInteractiveSessionStatus status)
+    {
+        bool? commandReportedSuccess = status.State switch
+        {
+            MaintenanceInteractiveSessionState.Completed when status.ExitCode == 0 => true,
+            MaintenanceInteractiveSessionState.Failed => false,
+            _ => null
+        };
+        await _tailscaleMaintenanceService.CheckAfterUpdaterAsync(commandReportedSuccess);
+        OnTailscaleMaintenanceChanged();
+    }
+
     public async Task RefreshTailscaleRecoveryAsync()
     {
         if (IsTailscaleRecoveryChecking || !_dashboard.RouterConnected) return;
@@ -829,6 +887,8 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         OnPropertyChanged(nameof(AdGuardHomeMaintenance));
         OnPropertyChanged(nameof(AdGuardHomeInstalledVersion));
         OnPropertyChanged(nameof(AdGuardHomeLatestStableVersion));
+        OnPropertyChanged(nameof(AdGuardHomeLatestVersionLabel));
+        OnPropertyChanged(nameof(IsAdGuardHomePrerelease));
         OnPropertyChanged(nameof(AdGuardHomeServiceState));
         OnPropertyChanged(nameof(AdGuardHomeUpdateStatus));
         OnPropertyChanged(nameof(IsAdGuardHomeChecking));
@@ -842,7 +902,15 @@ public sealed partial class MaintenanceViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(TailscaleMaintenance));
         OnPropertyChanged(nameof(TailscaleInstalledVersion));
+        OnPropertyChanged(nameof(TailscaleInstalledDaemonBinaryVersion));
         OnPropertyChanged(nameof(TailscaleLatestStableVersion));
+        OnPropertyChanged(nameof(TailscaleCommunityUpdaterVersion));
+        OnPropertyChanged(nameof(TailscaleRunningDaemonVersion));
+        OnPropertyChanged(nameof(TailscaleVersionIntegrityWarning));
+        OnPropertyChanged(nameof(IsTailscaleCliUpToDate));
+        OnPropertyChanged(nameof(IsTailscaleCliAndDaemonUpToDate));
+        OnPropertyChanged(nameof(IsTailscaleOfficialReleaseNewer));
+        OnPropertyChanged(nameof(TailscaleOfficialReleaseNotice));
         OnPropertyChanged(nameof(TailscaleServiceState));
         OnPropertyChanged(nameof(TailscaleUpdateStatus));
         OnPropertyChanged(nameof(IsTailscaleChecking));

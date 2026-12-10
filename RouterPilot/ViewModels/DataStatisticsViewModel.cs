@@ -21,6 +21,7 @@ namespace RouterPilot.ViewModels;
 public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposable
 {
     private const int ChartApplicationLimit = 5;
+    private const int DistributionApplicationLimit = 5;
     private const int RecentTrafficSampleLimit = 5;
     private static readonly TimeSpan HistorySampleInterval = TimeSpan.FromSeconds(10);
     private readonly DataStatisticsService _dataStatisticsService;
@@ -31,10 +32,12 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
     private readonly SemaphoreSlim _detailGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCancellation = new();
     private bool _loaded;
+    private DataStatisticsCapabilityReadFact? _currentCapabilityFact;
     private bool _fullTableLoaded;
     private long? _topAppsPeriodSeconds;
     private bool _disposed;
     private readonly TrafficSessionAccumulator _trafficSession = new();
+    private readonly ObservableCollection<TrafficSessionSample> _sessionTrafficPoints = new();
     private DateTime? _lastHistorySampleUtc;
 
     [ObservableProperty] private bool isLoading;
@@ -65,13 +68,18 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
 
     public ObservableCollection<ApplicationTrafficStat> TopApps { get; } = new();
     public ObservableCollection<ApplicationTrafficRow> AllApplications { get; } = new();
+    public ObservableCollection<ApplicationTrafficDistributionItem> ApplicationDistribution { get; } = new();
     public ICollectionView AllApplicationsView { get; }
     public ObservableCollection<ApplicationDeviceTraffic> DetailDevices { get; } = new();
     public ICollectionView DetailDevicesView { get; }
     public ISeries[] TrafficSeries { get; private set; } = [];
+    public ISeries[] SessionTrafficSeries { get; }
+    public ISeries[] ApplicationDistributionSeries { get; private set; } = [];
     public ISeries[] DetailTrafficSeries { get; private set; } = [];
     public Axis[] TrafficXAxes { get; }
     public Axis[] TrafficYAxes { get; }
+    public Axis[] SessionTrafficXAxes { get; }
+    public Axis[] SessionTrafficYAxes { get; }
     public IAsyncRelayCommand RefreshCommand { get; }
     public IRelayCommand ResetTrafficSessionCommand { get; }
     public IReadOnlyList<TrafficSessionSample> TrafficHistory => _trafficSession.History;
@@ -79,7 +87,13 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         _trafficSession.GetMostRecentHistory(RecentTrafficSampleLimit);
 
     public bool HasTopApps => TopApps.Count > 0;
+    public bool HasApplicationDistribution => ApplicationDistribution.Count > 0;
+    public bool HasMostActiveApplication => ApplicationDistribution.Count > 0;
+    public string MostActiveApplicationName => ApplicationDistribution.FirstOrDefault()?.Name ?? "Unavailable";
+    public string MostActiveApplicationTraffic => ApplicationDistribution.FirstOrDefault()?.TotalDisplay ?? "Unavailable";
+    public bool HasSessionTrafficHistory => _trafficSession.History.Count >= 2;
     public bool HasLoaded => _loaded;
+    public DataStatisticsCapabilityReadFact? CurrentCapabilityFact => _currentCapabilityFact;
     public bool HasNoTopApps => !IsLoading && Status == RouterPilotStatus.Active && TopApps.Count == 0;
     public string TopAppsEmptyText => "No application traffic is available for the current period.";
     public bool HasAllApplications => !AllApplicationsView.IsEmpty;
@@ -91,6 +105,7 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
     public string AggregateTotalTraffic => Aggregate is null ? "Unavailable" : FormatBytes(Aggregate.TotalBytes);
     public string AggregateDownload => Aggregate is null ? "Unavailable" : FormatBytes(Aggregate.DownloadBytes);
     public string AggregateUpload => Aggregate is null ? "Unavailable" : FormatBytes(Aggregate.UploadBytes);
+    public string ApplicationCountDisplay => AllApplications.Count.ToString("N0");
     public string AllApplicationsEmptyText => AllApplications.Count == 0
         ? "No application traffic is available for the current period."
         : "No applications match the current search.";
@@ -145,6 +160,46 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
                 Labeler = value => FormatBytes((long)Math.Max(0, value))
             }
         ];
+        SessionTrafficXAxes =
+        [
+            new Axis
+            {
+                Name = "Observed time",
+                Labeler = FormatTimeLabel,
+                MinStep = TimeSpan.FromMinutes(1).Ticks
+            }
+        ];
+        SessionTrafficYAxes =
+        [
+            new Axis
+            {
+                Name = "Rate",
+                MinLimit = 0,
+                Labeler = value => FormatRate((long)Math.Max(0, value))
+            }
+        ];
+        // These instances deliberately outlive individual observations. Replacing
+        // them on every sample made LiveCharts recreate the visual tree and
+        // replay its update animation, which presented as chart flicker.
+        SessionTrafficSeries =
+        [
+            new LineSeries<TrafficSessionSample>
+            {
+                Name = "Download", Values = _sessionTrafficPoints,
+                Mapping = (sample, _) => new Coordinate(sample.TimestampUtc.Ticks, sample.DownloadBytesPerSecond),
+                GeometrySize = 0, LineSmoothness = 0,
+                XToolTipLabelFormatter = point => point.Model is TrafficSessionSample sample ? $"Observed: {sample.TimestampUtc.ToLocalTime():t}" : "Observed: -",
+                YToolTipLabelFormatter = point => point.Model is TrafficSessionSample sample ? $"Download: {FormatRate(sample.DownloadBytesPerSecond)}" : "Download: 0 B/s"
+            },
+            new LineSeries<TrafficSessionSample>
+            {
+                Name = "Upload", Values = _sessionTrafficPoints,
+                Mapping = (sample, _) => new Coordinate(sample.TimestampUtc.Ticks, sample.UploadBytesPerSecond),
+                GeometrySize = 0, LineSmoothness = 0,
+                XToolTipLabelFormatter = point => point.Model is TrafficSessionSample sample ? $"Observed: {sample.TimestampUtc.ToLocalTime():t}" : "Observed: -",
+                YToolTipLabelFormatter = point => point.Model is TrafficSessionSample sample ? $"Upload: {FormatRate(sample.UploadBytesPerSecond)}" : "Upload: 0 B/s"
+            }
+        ];
     }
 
     public Task EnsureLoadedAsync() => _loaded ? Task.CompletedTask : RefreshAsync();
@@ -178,11 +233,16 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
     public void ResetForRouterSession()
     {
         _trafficSession.Reset();
+        _sessionTrafficPoints.Clear();
         _lastHistorySampleUtc = null;
         UpdateTrafficPresentation(null);
         _loaded = false;
+        SetCurrentCapabilityFact(null);
         TopApps.Clear();
         TrafficSeries = [];
+        _sessionTrafficPoints.Clear();
+        ApplicationDistribution.Clear();
+        ApplicationDistributionSeries = [];
         ClearFullTable();
         DetailDevices.Clear();
         DetailTrafficSeries = [];
@@ -202,17 +262,23 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
 
         try
         {
+            string routerProfileId = _activeRouter.CurrentProfileId;
             long routerSession = _activeRouter.Version;
             IsLoading = true;
             RefreshCommand.NotifyCanExecuteChanged();
             DataStatisticsReadResult readResult = await _dataStatisticsService
                 .ReadAsync(_disposeCancellation.Token);
-            if (_activeRouter.Version != routerSession)
+            DataStatisticsCapabilityReadFact? capabilityFact = readResult.CapabilityFact;
+            if (_activeRouter.Version != routerSession ||
+                !string.Equals(_activeRouter.CurrentProfileId, routerProfileId, StringComparison.Ordinal) ||
+                capabilityFact is { Context: var context } &&
+                (context.Version != routerSession || !string.Equals(context.RouterProfileId, routerProfileId, StringComparison.Ordinal)))
                 return;
+            SetCurrentCapabilityFact(capabilityFact);
             _loaded = true;
             OnPropertyChanged(nameof(HasLoaded));
-            Apply(readResult);
-            if (readResult.TrafficSnapshot is { IsValid: true } traffic)
+            Apply(capabilityFact);
+            if (capabilityFact?.TrafficSnapshot is { IsValid: true } traffic)
             {
                 System.Diagnostics.Debug.WriteLine($"Traffic sample: source={traffic.InterfaceName}; rx={traffic.ReceivedBytes}; tx={traffic.TransmittedBytes}; at={traffic.CapturedAtUtc:O}; priorSamples={_trafficSession.SampleCount}.");
                 bool retainHistory = _lastHistorySampleUtc is null ||
@@ -234,9 +300,14 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
                 System.Diagnostics.Debug.WriteLine("Traffic session sample unavailable; accumulator unchanged.");
                 UpdateTrafficPresentation(null);
             }
-            if (readResult.Availability == DataStatisticsAvailability.Available)
+            if (capabilityFact is
+                {
+                    Support: DataStatisticsCapabilitySupport.Supported,
+                    OperatingState: DataStatisticsOperatingState.EnabledAndDpiActive,
+                    ReadAvailability: DataStatisticsReadAvailability.Available
+                })
             {
-                await RefreshFullTableAsync(readResult.Snapshot?.PeriodSeconds);
+                await RefreshFullTableAsync(capabilityFact.Snapshot?.PeriodSeconds);
                 if (SelectedDetail is not null)
                     await OpenApplicationDetailAsync(SelectedDetail.ApplicationId, SelectedDetail.ApplicationName);
             }
@@ -248,6 +319,9 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         {
             TopApps.Clear();
             TrafficSeries = [];
+            _sessionTrafficPoints.Clear();
+            ApplicationDistribution.Clear();
+            ApplicationDistributionSeries = [];
             ClearFullTable();
             Status = RouterPilotStatus.Error;
             StatusTitle = "Data Statistics temporarily unavailable";
@@ -293,26 +367,43 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         OnPropertyChanged(nameof(TrafficHistory));
         OnPropertyChanged(nameof(RecentTrafficSamples));
         OnPropertyChanged(nameof(TrafficSessionStatus));
+        if (sample is { } accepted)
+            _sessionTrafficPoints.Add(accepted);
+        OnPropertyChanged(nameof(HasSessionTrafficHistory));
     }
 
     private static string FormatRate(long bytesPerSecond) => TrafficRateFormatter.Format(bytesPerSecond);
 
-    private void Apply(DataStatisticsReadResult result)
+    private void SetCurrentCapabilityFact(DataStatisticsCapabilityReadFact? capabilityFact)
+    {
+        if (ReferenceEquals(_currentCapabilityFact, capabilityFact)) return;
+        _currentCapabilityFact = capabilityFact;
+        OnPropertyChanged(nameof(CurrentCapabilityFact));
+    }
+
+    private void Apply(DataStatisticsCapabilityReadFact? capabilityFact)
     {
         TopApps.Clear();
         TrafficSeries = [];
+        ApplicationDistribution.Clear();
+        ApplicationDistributionSeries = [];
         _topAppsPeriodSeconds = null;
         ClearFullTable();
-        DataStatisticsStatus? routerStatus = result.Status;
+        DataStatisticsStatus? routerStatus = capabilityFact?.Status;
         DpiLibrary = FormatDpiLibrary(routerStatus);
 
-        switch (result.Availability)
+        switch (capabilityFact)
         {
-            case DataStatisticsAvailability.Available:
+            case
+            {
+                Support: DataStatisticsCapabilitySupport.Supported,
+                OperatingState: DataStatisticsOperatingState.EnabledAndDpiActive,
+                ReadAvailability: DataStatisticsReadAvailability.Available
+            }:
                 Status = RouterPilotStatus.Active;
                 StatusTitle = "Data Statistics active";
                 StatusDetail = "Application traffic classified by the router's DPI engine.";
-                DataStatisticsSnapshot snapshot = result.Snapshot ?? new DataStatisticsSnapshot();
+                DataStatisticsSnapshot snapshot = capabilityFact.Snapshot ?? new DataStatisticsSnapshot();
                 _topAppsPeriodSeconds = snapshot.PeriodSeconds;
                 CurrentPeriod = FormatPeriod(snapshot.PeriodSeconds);
                 foreach (ApplicationTrafficStat app in snapshot.TopApps)
@@ -320,21 +411,29 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
                 TrafficSeries = BuildTrafficSeries(snapshot.TopApps);
                 break;
 
-            case DataStatisticsAvailability.Disabled:
+            case
+            {
+                Support: DataStatisticsCapabilitySupport.Supported,
+                OperatingState: DataStatisticsOperatingState.Disabled
+            }:
                 Status = RouterPilotStatus.Disabled;
                 StatusTitle = "Data Statistics is disabled";
                 StatusDetail = "Data Statistics is disabled on the router.";
                 CurrentPeriod = "Current period unavailable";
                 break;
 
-            case DataStatisticsAvailability.DpiInactive:
+            case
+            {
+                Support: DataStatisticsCapabilitySupport.Supported,
+                OperatingState: DataStatisticsOperatingState.DpiInactive
+            }:
                 Status = RouterPilotStatus.Pending;
                 StatusTitle = "Data Statistics is unavailable";
                 StatusDetail = "The router's DPI engine is not currently active.";
                 CurrentPeriod = "Current period unavailable";
                 break;
 
-            case DataStatisticsAvailability.Unsupported:
+            case { Support: DataStatisticsCapabilitySupport.Unsupported }:
                 Status = RouterPilotStatus.Disabled;
                 StatusTitle = "Data Statistics is not available";
                 StatusDetail = "This router does not expose the required Data Statistics read interface.";
@@ -399,6 +498,8 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         foreach (ApplicationTrafficRow app in snapshot.Applications)
             AllApplications.Add(app);
 
+        BuildApplicationDistribution(snapshot.Applications);
+
         if (!ArePeriodsAligned(topAppsPeriodSeconds, snapshot.Period))
         {
             FullTablePeriodWarning = "Application table period differs from Top Apps period.";
@@ -412,6 +513,8 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
     {
         _fullTableLoaded = false;
         AllApplications.Clear();
+        ApplicationDistribution.Clear();
+        ApplicationDistributionSeries = [];
         Aggregate = null;
         FullTablePeriod = "Current period unavailable";
         FullTableError = string.Empty;
@@ -516,6 +619,58 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         })
         .ToArray();
 
+    // This is deliberately an in-process observation chart. Each point is a
+    // real accepted counter delta; no gaps are filled and it is reset whenever
+    // the counter source changes or the user resets the session.
+    private void BuildApplicationDistribution(IReadOnlyList<ApplicationTrafficRow> applications)
+    {
+        ApplicationDistribution.Clear();
+        ApplicationDistributionSeries = [];
+
+        // The full application table is the only accepted source that can
+        // describe the complete current period. Do not imply that the router's
+        // shorter Top Apps result is a whole-network distribution.
+        long totalBytes = applications.Aggregate(0L, (total, application) =>
+            application.TotalBytes > long.MaxValue - total ? long.MaxValue : total + application.TotalBytes);
+        if (totalBytes <= 0)
+            return;
+
+        List<ApplicationTrafficRow> ranked = applications
+            .Where(application => application.TotalBytes > 0)
+            .OrderByDescending(application => application.TotalBytes)
+            .ToList();
+        if (ranked.Count == 0)
+            return;
+
+        foreach (ApplicationTrafficRow application in ranked.Take(DistributionApplicationLimit))
+            ApplicationDistribution.Add(new ApplicationTrafficDistributionItem(
+                application.DisplayName,
+                application.TotalBytes,
+                totalBytes));
+
+        long otherBytes = ranked.Skip(DistributionApplicationLimit).Aggregate(0L, (total, application) =>
+            application.TotalBytes > long.MaxValue - total ? long.MaxValue : total + application.TotalBytes);
+        if (otherBytes > 0)
+            ApplicationDistribution.Add(new ApplicationTrafficDistributionItem("Other applications", otherBytes, totalBytes));
+
+        ApplicationDistributionSeries = ApplicationDistribution
+            .Select(item => (ISeries)new PieSeries<double>
+            {
+                Name = item.Name,
+                Values = [item.TotalBytes],
+                InnerRadius = 62,
+                // TotalBytes remains the numeric chart value.  Only the
+                // presentation layer is formatted so slice geometry and
+                // percentages retain the router's exact byte counters.
+                ToolTipLabelFormatter = _ => $"{item.Name}: {item.TotalDisplay} ({item.ShareDisplay})",
+                // The adjacent ranked list is the responsive visible label
+                // surface; suppressing labels inside the compact donut avoids
+                // collisions while the tooltip remains fully formatted.
+                DataLabelsSize = 0
+            })
+            .ToArray();
+    }
+
     public static string DisplayName(ApplicationTrafficStat app) =>
         !string.IsNullOrWhiteSpace(app.Label) ? app.Label :
         !string.IsNullOrWhiteSpace(app.ApplicationName) ? app.ApplicationName :
@@ -608,9 +763,12 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
     {
         try
         {
-            return DateTimeOffset.FromUnixTimeSeconds((long)unixSeconds)
-                .LocalDateTime
-                .ToString("t");
+            // Application data uses Unix seconds; the session accumulator uses
+            // DateTime ticks to retain the precision of its observed samples.
+            DateTime localTime = unixSeconds > 10_000_000_000d
+                ? new DateTime((long)unixSeconds, DateTimeKind.Utc).ToLocalTime()
+                : DateTimeOffset.FromUnixTimeSeconds((long)unixSeconds).LocalDateTime;
+            return localTime.ToString("t");
         }
         catch (ArgumentOutOfRangeException)
         {
@@ -621,8 +779,15 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
     private void NotifyPresentationChanged()
     {
         OnPropertyChanged(nameof(TrafficSeries));
+        OnPropertyChanged(nameof(SessionTrafficSeries));
+        OnPropertyChanged(nameof(ApplicationDistributionSeries));
         OnPropertyChanged(nameof(HasTopApps));
+        OnPropertyChanged(nameof(HasApplicationDistribution));
+        OnPropertyChanged(nameof(HasMostActiveApplication));
+        OnPropertyChanged(nameof(MostActiveApplicationName));
+        OnPropertyChanged(nameof(MostActiveApplicationTraffic));
         OnPropertyChanged(nameof(HasNoTopApps));
+        OnPropertyChanged(nameof(HasSessionTrafficHistory));
     }
 
     private bool FilterApplication(object item) => item is ApplicationTrafficRow application &&
@@ -638,9 +803,15 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         OnPropertyChanged(nameof(AggregateTotalTraffic));
         OnPropertyChanged(nameof(AggregateDownload));
         OnPropertyChanged(nameof(AggregateUpload));
+        OnPropertyChanged(nameof(ApplicationCountDisplay));
         OnPropertyChanged(nameof(HasFullTablePeriodWarning));
         OnPropertyChanged(nameof(HasApplicationSearch));
         OnPropertyChanged(nameof(AllApplicationsEmptyText));
+        OnPropertyChanged(nameof(ApplicationDistributionSeries));
+        OnPropertyChanged(nameof(HasApplicationDistribution));
+        OnPropertyChanged(nameof(HasMostActiveApplication));
+        OnPropertyChanged(nameof(MostActiveApplicationName));
+        OnPropertyChanged(nameof(MostActiveApplicationTraffic));
     }
 
     private void NotifyDetailPresentationChanged()
@@ -690,4 +861,26 @@ public sealed partial class DataStatisticsViewModel : ObservableObject, IDisposa
         _refreshGate.Dispose();
         _detailGate.Dispose();
     }
+}
+
+/// <summary>
+/// A deterministic presentation projection of the authoritative full
+/// application-traffic table for the current router period.
+/// </summary>
+public sealed class ApplicationTrafficDistributionItem
+{
+    public ApplicationTrafficDistributionItem(string name, long totalBytes, long distributionTotalBytes)
+    {
+        Name = string.IsNullOrWhiteSpace(name) ? "Unlabelled application" : name;
+        TotalBytes = Math.Max(0, totalBytes);
+        SharePercent = distributionTotalBytes > 0
+            ? Math.Clamp((double)TotalBytes / distributionTotalBytes * 100d, 0d, 100d)
+            : 0d;
+    }
+
+    public string Name { get; }
+    public long TotalBytes { get; }
+    public double SharePercent { get; }
+    public string TotalDisplay => DataStatisticsViewModel.FormatBytes(TotalBytes);
+    public string ShareDisplay => $"{SharePercent:0.#}%";
 }

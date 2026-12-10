@@ -135,6 +135,7 @@ namespace RouterPilot.ViewModels
             candidates.AddRange(_dashboard.DhcpReservations.Select(item => Result("DHCP Reservation", Name(item.Hostname), $"DHCP Reservation • {item.IpAddress}", $"{item.Hostname} {item.IpAddress} {ClientIdentity.NormalizeHexMac(item.MacAddress)}", "dhcp", ClientIdentity.NormalizeHexMac(item.MacAddress), "#16803C")));
             candidates.AddRange(_dashboard.WifiNetworks.Select(item => Result("Wi-Fi Network", item.Ssid, $"Wi-Fi Network • {item.Band}", $"{item.Ssid} {item.Band} {item.Interface} {item.GuestClassificationDisplay}", "wifi", $"{item.Radio}:{item.Interface}:{item.Ssid}", "#6A4FB3")));
             candidates.AddRange(Pages.Select(item => Result("Page", item.Title, item.Subtitle, item.Terms, item.Target, item.Target, "#687386")));
+            candidates.AddRange(Commands.Select(item => Result("Command", item.Title, item.Subtitle, item.Terms, item.Target, item.Target, "#3367D6")));
             List<GlobalSearchResult> matches = candidates.Where(item => Match(item.SearchTerms, search, mac)).GroupBy(item => item.Category + ":" + item.EntityId, StringComparer.OrdinalIgnoreCase).Select(item => item.First()).OrderByDescending(item => Rank(item, search, mac)).ThenBy(item => item.Title, StringComparer.OrdinalIgnoreCase).ToList();
             foreach (GlobalSearchResult result in matches.Take(ResultLimit)) Results.Add(result);
             StatusMessage = Results.Count == 0 ? "No results." : $"{Results.Count} results found.";
@@ -160,31 +161,48 @@ namespace RouterPilot.ViewModels
         private static string NormalisePortToken(string? value) => (value ?? string.Empty).Trim().Replace('–', '-').Replace('—', '-').Replace(':', '-');
         private static readonly (string Title, string Subtitle, string Terms, string Target)[] Pages = [
             ("Overview", "Page", "overview home dashboard", "overview"),
-            ("Network Health", "Overview page", "network health health network status troubleshooting troubleshoot diagnostics diagnose internet problem wifi problem dns problem vpn problem network issues", "health"),
             ("Traffic Processing", "Network overview", "sqm cake traffic shaping bandwidth shaping dpi traffic processing flow offload flow offloading software offload hardware offload network acceleration hardware acceleration fast path traffic statistics visibility", "network"),
             ("Home Network Report", "Maintenance · Reports", "network report home network report privacy-safe report", "maintenance-reports"),
             ("Clients", "Page", "clients devices", "clients"),
             ("Known Clients", "Clients page", "known clients devices history", "clients"),
-            ("Network", "Page", "network internet wan latency gateway dns dhcp dhcpv4 dhcpv6 ipv6 ip6 router advertisement ra guest guest network guest wifi lan lan configuration subnet bridge vlan mtu network map network mode router mode access point repeater drop-in gateway iot", "health"),
+            ("Network", "Page", "network internet wan latency gateway dns dhcp dhcpv4 dhcpv6 ipv6 ip6 router advertisement ra guest guest network guest wifi lan lan configuration subnet bridge vlan mtu network map network mode access point repeater drop-in gateway iot", "network"),
             ("Router", "Router page", "router telemetry overview ports ethernet wifi wi-fi wireless multi-wan multiwan failover dns performance temperature thermal storage external storage usb samba smb nas file sharing", "router"),
             ("Wi-Fi", "Router page", "wifi wi-fi wireless guest guest network radio bss", "wifi"),
             ("Multi-WAN", "Router page", "multi-wan multiwan wan failover default route", "router"),
-            ("Port Forwarding", "Protection page", "port forwarding port forward forwarded ports nat", "protection"),
+            ("Port Forwarding", "Network page", "port forwarding port forward forwarded ports nat", "port-forward"),
             ("DHCP / LAN", "Network page", "dhcp dhcpv4 dhcpv6 lan subnet bridge vlan", "dhcp"),
-            ("IPv6", "Network page", "ipv6 ip6 router advertisement ra prefix delegation", "health"),
+            ("IPv6", "Network page", "ipv6 ip6 router advertisement ra prefix delegation", "network"),
             ("Storage & File Sharing", "Router page", "storage external storage usb disk samba smb nas file sharing shares", "router"),
             ("VPN", "VPN page", "vpn openvpn wireguard tailscale tunnel vpn dashboard client server", "vpn"),
             ("Protection", "Page", "dns adguard protection", "protection"),
             ("Data Statistics", "Page", "data statistics traffic bandwidth analytics", "analytics"),
             ("Maintenance", "Page", "maintenance", "maintenance-overview"),
-            ("Network Health", "Maintenance · Health", "diagnostics diagnose troubleshoot troubleshooting internet problem wifi problem dns problem vpn problem client problem ethernet problem storage problem network problem network not working slow internet slow wifi", "maintenance-health"),
-            ("Network Health", "Maintenance · Health", "network health health network status", "maintenance-health"),
+            ("Maintenance Status", "Maintenance · Health", "maintenance health status router services service status processes", "maintenance-health"),
+            ("Maintenance Services", "Maintenance · Health", "maintenance services service state running processes", "maintenance-health"),
             ("Configuration Snapshot", "Maintenance · Snapshots", "configuration snapshot router snapshot configuration changes router changes change detection compare router before update after update change journal observable changes known good", "maintenance-snapshots"),
             ("Router Firmware", "Router · Firmware", "firmware upgrade pre upgrade post upgrade upgrade check lifecycle OpenWrt system version", "router-firmware"),
-            ("Router Logs & Events", "Maintenance · Logs & Events", "router logs logs system log syslog logread events event timeline maintenance history maintenance log", "maintenance-logs"),
+            ("Maintenance History", "Activity & Logs · Maintenance", "router logs logs system log syslog logread events event timeline maintenance history maintenance log", "maintenance-logs"),
             ("Support Toolkit", "Maintenance · Support", "support support toolkit privacy-safe support diagnostics", "maintenance-support"),
             ("About", "Page", "about version information", "about"),
-            ("Timeline", "Page", "timeline recent activity router events session history", "timeline")
+            ("Activity & Logs", "Page", "timeline recent activity router events session history activity log notifications diagnostics developer maintenance history", "timeline"),
+            ("Notification History", "Activity & Logs · Notifications", "notification notifications alerts issued history", "activity-notifications"),
+            ("Developer Diagnostics", "Activity & Logs · Dev only", "developer log devlog diagnostics trace debug errors", "activity-dev"),
+            ("System Event History", "Activity & Logs · Router & System", "system event history router system", "activity-system")
+        ];
+
+        // Commands map only to established navigation targets; they do not
+        // create router actions or a second navigation backend.
+        private static readonly (string Title, string Subtitle, string Terms, string Target)[] Commands = [
+            ("Open Overview", "Command", "open overview home dashboard", "overview"),
+            ("Open Devices", "Command", "open devices clients", "clients"),
+            ("Open DNS & Protection", "Command", "open dns protection adguard", "protection"),
+            ("Open Analytics", "Command", "open analytics network activity data statistics", "analytics"),
+            ("Open Activity", "Command", "open activity timeline events", "timeline"),
+            ("Open Wi-Fi", "Command", "open wifi wireless", "wifi"),
+            ("Open VPN", "Command", "open vpn", "vpn"),
+            ("Open Maintenance", "Command", "open maintenance", "maintenance-overview"),
+            ("Open Settings", "Command", "open settings preferences", "settings"),
+            ("Open Network Map", "Command", "open network map topology", "network-map")
         ];
 
         private void ApplySearch()

@@ -17,6 +17,26 @@ using Renci.SshNet.Common;
 using RouterPilot.ViewModels;
 
 static void Require(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
+WifiRadioInfo activeWifi = new() { Band = "2.4 GHz", Ssid = "main", Status = "Online" };
+WifiRadioInfo inactiveWifi = new() { Band = "5 GHz", Ssid = "disabled", Status = "Disabled" };
+WifiRadioInfo unknownWifi = new() { Band = "6 GHz", Ssid = "configured", Status = "Configured" };
+var wifiDashboard = new DashboardViewModel();
+wifiDashboard.UpdateWifiRadios([activeWifi, inactiveWifi, unknownWifi]);
+Require(wifiDashboard.WifiNetworks.Count == 3 && wifiDashboard.ActiveWifiNetworkCount == 1,
+    "disabled and configured networks remain manageable but do not count as active");
+var unconfiguredRouter = new UnconfiguredActiveRouterContext();
+var firstRunDashboard = new DashboardViewModel(
+    clientInventory: new ClientInventoryState(),
+    activeRouter: unconfiguredRouter);
+Require(firstRunDashboard.CurrentDeviceSnapshot.State == OverviewCurrentDeviceSnapshotState.Waiting,
+    "first-run dashboard construction tolerates the absence of an active router profile");
+Require(!inactiveWifi.IsOperational && !unknownWifi.IsOperational && unknownWifi.StatusDisplay == RouterPilotStatusPresentation.NotAvailable,
+    "unknown configured state is distinct from operational state");
+WifiExperienceSnapshot wifiSummary = WifiExperienceProjection.Create(
+    wifiDashboard.WifiNetworks, null, 0, null, null, 0);
+Require(wifiSummary.ActiveNetworkCount == 1 && wifiSummary.ActiveNetworkCountDisplay == "1 active network" &&
+    wifiSummary.ReportedBands == "2.4 GHz" && !wifiSummary.RadioSummary.Contains("disabled", StringComparison.OrdinalIgnoreCase),
+    "Wi-Fi live summary includes operational networks and supported active bands only");
 var temperatureDisplay = new TemperatureDisplayService();
 Require(temperatureDisplay.Unit == TemperatureUnit.Celsius &&
     temperatureDisplay.Format(0) == "0 °C" &&
@@ -78,7 +98,7 @@ healthMemory.ApplyMemoryTelemetry(new RouterInfo
     MemoryAvailable = consistencyPresentation.Available, MemoryBuffered = consistencyPresentation.Buffered,
     MemoryCache = consistencyPresentation.Cached
 });
-Require(healthMemory.MemoryHealthText == "Healthy" && healthMemory.MemoryHealthColour == "#16803C",
+Require(healthMemory.MemoryHealthText == "Healthy" && healthMemory.MemoryHealthColour == RouterPilotStatusPresentation.Colour(RouterPilotStatus.Active),
     "memory health consumes the same canonical usage percentage as the detail values");
 var notifiedMemoryProperties = new List<string?>();
 dashboardMemory.PropertyChanged += (_, args) => notifiedMemoryProperties.Add(args.PropertyName);
@@ -296,6 +316,27 @@ Require(knownProjection.IsOnline && knownProjection.Secondary == discoveredClien
 Require(knownDetails.Manufacturer == discoveredClient.Manufacturer && knownDetails.ConnectionType == discoveredClient.ConnectionType &&
     knownDetails.LiveInterface == discoveredClient.LiveInterface, "Known Device details retain router-derived enrichment independently of AdGuard");
 Require(knownDetails.TotalQueriesDisplay == RouterPilotStatusPresentation.NotAvailable, "Known Device DNS fields remain unavailable when AdGuard enrichment is absent");
+var typedKnownInventory = new ClientInventoryState();
+typedKnownInventory.Update([discoveredClient], "router-a", 1);
+Require(DeviceIdentity.TryCreate("aa-bb-cc-dd-ee-40", out DeviceIdentity discoveredIdentity),
+    "Known Devices profile identity uses the existing strict canonical MAC form");
+Require(typedKnownInventory.DeviceSnapshot.Observations.TryGetValue(discoveredIdentity, out DeviceObservation? discoveredObservation),
+    "typed inventory retains the current accepted Known Devices observation");
+var typedKnownProjection = new KnownDeviceInfo
+{
+    Profile = new ClientProfile { Key = "aa-bb-cc-dd-ee-40", LastKnownName = discoveredClient.Name },
+    CurrentObservation = discoveredObservation
+};
+Require(typedKnownProjection.IsOnline == knownProjection.IsOnline &&
+    typedKnownProjection.Name == knownProjection.Name &&
+    typedKnownProjection.Secondary == knownProjection.Secondary &&
+    typedKnownProjection.IpAddress == knownProjection.IpAddress &&
+    typedKnownProjection.Status == knownProjection.Status &&
+    typedKnownProjection.ToClientInfo().LiveInterface == knownDetails.LiveInterface,
+    "typed current observation projects identically to the legacy Known Devices current-client path");
+typedKnownInventory.Update([new ClientInfo { MacAddress = "not-a-mac", Name = "Invalid" }], "router-a", 1);
+Require(typedKnownInventory.DeviceSnapshot.IsEmpty && typedKnownInventory.Snapshot.Count == 0,
+    "invalid current inventory cannot create a typed Known Devices observation");
 var generatedIpName = new KnownDeviceInfo
 {
     Profile = new ClientProfile { Key = "AA:BB:CC:DD:EE:42", LastKnownName = "1921681103", LastKnownIpAddress = "192.168.1.103" }
@@ -335,6 +376,17 @@ ClientInfo movedClient = new()
 var movedKnown = new KnownDeviceInfo { Profile = rememberedProfile, CurrentClient = movedClient };
 Require(movedKnown.IsOnline && movedKnown.IpAddress == "192.168.1.99" && movedKnown.TotalQueriesDisplay == "0" &&
     movedKnown.BlockRateDisplay == "0.0%", "Known Device follows current MAC identity when IP changes and preserves genuine DNS zero");
+var typedMovedInventory = new ClientInventoryState();
+typedMovedInventory.Update([movedClient], "router-a", 1);
+Require(DeviceIdentity.TryCreate(rememberedProfile.Key, out DeviceIdentity movedIdentity),
+    "same MAC with a new IP creates the existing strict typed identity");
+Require(typedMovedInventory.DeviceSnapshot.Observations.TryGetValue(movedIdentity, out DeviceObservation? movedObservation),
+    "same MAC with a new IP remains one typed current identity");
+var typedMovedKnown = new KnownDeviceInfo { Profile = rememberedProfile, CurrentObservation = movedObservation };
+Require(typedMovedKnown.IsOnline && typedMovedKnown.IpAddress == movedKnown.IpAddress &&
+    typedMovedKnown.TotalQueriesDisplay == movedKnown.TotalQueriesDisplay &&
+    typedMovedKnown.BlockRateDisplay == movedKnown.BlockRateDisplay,
+    "typed Known Devices projection preserves same-MAC IP-change behavior");
 Require(RouterTemperatureHealth.IsFlint2("GL-MT6000"), "Flint 2 model identification");
 Require(RouterTemperatureHealth.Evaluate("GL-MT6000", "50 °C") == TemperatureHealthState.Normal, "50 C is normal");
 Require(RouterTemperatureHealth.Evaluate("GL-MT6000", "60 °C") == TemperatureHealthState.Normal, "60 C is normal");
@@ -346,26 +398,202 @@ Require(RouterTemperatureHealth.Evaluate("GL-MT6000", "80 °C") == TemperatureHe
 Require(RouterTemperatureHealth.Evaluate("GL-MT6000", "90 °C") == TemperatureHealthState.High, "90 C is high");
 Require(RouterTemperatureHealth.Evaluate("GL-MT6000", "-") == TemperatureHealthState.Unavailable, "unavailable temperature is neutral");
 Require(RouterTemperatureHealth.Evaluate("GL-AX1800", "52 °C") == TemperatureHealthState.Unavailable, "unknown model remains neutral");
-NetworkHealthViewInput Input(DataFreshnessState router = DataFreshnessState.Fresh, DataFreshnessState wan = DataFreshnessState.Fresh, DataFreshnessState adGuardFreshness = DataFreshnessState.Fresh, DataFreshnessState wifi = DataFreshnessState.Fresh, DataFreshnessState dhcp = DataFreshnessState.Fresh, AdGuardAvailabilityState adGuard = AdGuardAvailabilityState.Available, bool includeAdGuard = true, string vpn = "Connected", bool vpnAvailable = true, bool vpnConfigured = true, bool statsLoaded = true, RouterPilotStatus stats = RouterPilotStatus.Active, string cpu = "10%", string temperature = "45 C", string memory = "40%", string storage = "20%", string uptime = "1d", string load = "0.1", string routerFirmwareVersion = "4.6.0", FirmwareUpdateCheckStatus firmwareStatus = FirmwareUpdateCheckStatus.UpToDate) => new(router, wan, adGuardFreshness, DataFreshnessState.Fresh, wifi, dhcp, true, true, "now", "1.2.3.4", "192.168.1.1", "1.1.1.1", adGuard, includeAdGuard, true, true, false, vpnAvailable, vpnConfigured, vpn, "WireGuard", 2, 2, 0, 0, 3, true, 3, 1, cpu, temperature, memory, storage, uptime, load, routerFirmwareVersion, firmwareStatus, statsLoaded, stats, "Existing status.");
+DataStatisticsCapabilityReadFact Fact(DataStatisticsCapabilitySupport support, DataStatisticsOperatingState operating, DataStatisticsReadAvailability read, string routerProfileId = "router-a", long version = 1) =>
+    new(support, operating, read, new DataStatisticsContextStamp(routerProfileId, version), null, null, null);
+NetworkHealthViewInput Input(DataFreshnessState router = DataFreshnessState.Fresh, DataFreshnessState wan = DataFreshnessState.Fresh, DataFreshnessState adGuardFreshness = DataFreshnessState.Fresh, DataFreshnessState wifi = DataFreshnessState.Fresh, DataFreshnessState dhcp = DataFreshnessState.Fresh, AdGuardAvailabilityState adGuard = AdGuardAvailabilityState.Available, bool includeAdGuard = true, bool adGuardProtectionKnown = true, bool adGuardProtected = true, bool adGuardPaused = false, string vpn = "Connected", bool vpnAvailable = true, bool vpnConfigured = true, bool statsLoaded = true, DataStatisticsCapabilityReadFact? statsFact = null, string cpu = "10%", string temperature = "45 C", string memory = "40%", string storage = "20%", string uptime = "1d", string load = "0.1", string routerFirmwareVersion = "4.6.0", FirmwareUpdateCheckStatus firmwareStatus = FirmwareUpdateCheckStatus.UpToDate) => new(router, wan, adGuardFreshness, DataFreshnessState.Fresh, wifi, dhcp, true, true, "now", "1.2.3.4", "192.168.1.1", "1.1.1.1", adGuard, includeAdGuard, adGuardProtectionKnown, adGuardProtected, adGuardPaused, vpnAvailable, vpnConfigured, vpn, "WireGuard", 2, 2, 0, 0, 3, true, 3, 1, cpu, temperature, memory, storage, uptime, load, routerFirmwareVersion, firmwareStatus, statsLoaded, statsFact ?? Fact(DataStatisticsCapabilitySupport.Supported, DataStatisticsOperatingState.EnabledAndDpiActive, DataStatisticsReadAvailability.Available));
 NetworkHealthViewSnapshot healthy = NetworkHealthViewProjection.Create(Input());
 Require(healthy.OverallStatus == "Healthy", "healthy state");
+AssertCoreConditions(healthy,
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Connected", RouterPilotStatus.Connected),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input() with { InternetConnected = false }),
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Disconnected", RouterPilotStatus.Error),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input(DataFreshnessState.Loading)));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input(DataFreshnessState.Stale)),
+    ("Router", "Stale", RouterPilotStatus.Pending),
+    ("Internet", "Connected", RouterPilotStatus.Connected),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input(DataFreshnessState.Unavailable)),
+    ("Router", "Unavailable", RouterPilotStatus.Error),
+    ("Internet", "Connected", RouterPilotStatus.Connected),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input(wan: DataFreshnessState.Loading)),
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Loading", RouterPilotStatus.Pending),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input(wan: DataFreshnessState.Stale)),
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Stale", RouterPilotStatus.Pending),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(NetworkHealthViewProjection.Create(Input(wan: DataFreshnessState.Unavailable)),
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Unavailable", RouterPilotStatus.Error),
+    ("AdGuard", "Protected", RouterPilotStatus.Active));
+NetworkHealthViewSnapshot dataStatisticsAvailable = NetworkHealthViewProjection.Create(Input());
+AssertDataStatisticsHealthRow(dataStatisticsAvailable, "Available", RouterPilotStatus.Active,
+    "Application traffic classified by the router's DPI engine.", "supported active available state");
+
+NetworkHealthViewSnapshot dataStatisticsNotLoaded = NetworkHealthViewProjection.Create(Input(statsLoaded: false) with { DataStatisticsCapabilityFact = null });
+AssertDataStatisticsHealthRow(dataStatisticsNotLoaded, "Not loaded", RouterPilotStatus.NotAvailable,
+    "Open Analytics to load its existing Data Statistics state.", "not-loaded lazy Analytics state");
+
+NetworkHealthViewSnapshot dataStatisticsDisabled = NetworkHealthViewProjection.Create(Input(statsFact:
+    Fact(DataStatisticsCapabilitySupport.Supported, DataStatisticsOperatingState.Disabled, DataStatisticsReadAvailability.NotReadBecauseDisabled)));
+AssertDataStatisticsHealthRow(dataStatisticsDisabled, "Disabled", RouterPilotStatus.Disabled,
+    "Data Statistics is disabled on the router.", "supported disabled state");
+
+NetworkHealthViewSnapshot dataStatisticsDpiInactive = NetworkHealthViewProjection.Create(Input(statsFact:
+    Fact(DataStatisticsCapabilitySupport.Supported, DataStatisticsOperatingState.DpiInactive, DataStatisticsReadAvailability.NotReadBecauseDpiInactive)));
+AssertDataStatisticsHealthRow(dataStatisticsDpiInactive, "DPI inactive", RouterPilotStatus.Pending,
+    "The router's DPI engine is not currently active.", "supported DPI-inactive state");
+
+NetworkHealthViewSnapshot dataStatisticsUnsupported = NetworkHealthViewProjection.Create(Input(statsFact:
+    Fact(DataStatisticsCapabilitySupport.Unsupported, DataStatisticsOperatingState.Unknown, DataStatisticsReadAvailability.Unknown)));
+AssertDataStatisticsHealthRow(dataStatisticsUnsupported, "Unsupported", RouterPilotStatus.NotAvailable,
+    "This router does not expose the required Data Statistics read interface.", "unsupported state");
+
+NetworkHealthViewSnapshot dataStatisticsTemporary = NetworkHealthViewProjection.Create(Input(statsFact:
+    Fact(DataStatisticsCapabilitySupport.Unknown, DataStatisticsOperatingState.Unknown, DataStatisticsReadAvailability.TemporarilyUnavailable)));
+AssertDataStatisticsHealthRow(dataStatisticsTemporary, "Temporarily unavailable", RouterPilotStatus.NotAvailable,
+    "RouterPilot could not read Data Statistics. Try Refresh again.", "temporary-unavailable state");
+
+NetworkHealthViewSnapshot dataStatisticsUnknown = NetworkHealthViewProjection.Create(Input(statsFact:
+    Fact(DataStatisticsCapabilitySupport.Unknown, DataStatisticsOperatingState.Unknown, DataStatisticsReadAvailability.Unknown)));
+AssertDataStatisticsHealthRow(dataStatisticsUnknown, "Unknown", RouterPilotStatus.NotAvailable,
+    "Data Statistics capability or current read state has not been established.", "unknown support state");
+
+NetworkHealthViewSnapshot dataStatisticsLoadedWithoutFact = NetworkHealthViewProjection.Create(Input() with { DataStatisticsCapabilityFact = null });
+AssertDataStatisticsHealthRow(dataStatisticsLoadedWithoutFact, "Unknown", RouterPilotStatus.NotAvailable,
+    "Data Statistics capability or current read state has not been established.", "loaded state without a fact");
+
+NetworkHealthViewSnapshot dataStatisticsImpossible = NetworkHealthViewProjection.Create(Input(statsFact:
+    Fact(DataStatisticsCapabilitySupport.Supported, DataStatisticsOperatingState.Disabled, DataStatisticsReadAvailability.Available)));
+AssertDataStatisticsHealthRow(dataStatisticsImpossible, "Unknown", RouterPilotStatus.NotAvailable,
+    "Data Statistics capability or current read state has not been established.", "impossible typed tuple");
+
+Require(new[] { dataStatisticsNotLoaded, dataStatisticsDisabled, dataStatisticsDpiInactive, dataStatisticsUnsupported,
+        dataStatisticsTemporary, dataStatisticsUnknown, dataStatisticsLoadedWithoutFact, dataStatisticsImpossible }
+        .All(snapshot => snapshot.OverallStatus == dataStatisticsAvailable.OverallStatus &&
+            snapshot.OverallSeverity == dataStatisticsAvailable.OverallSeverity &&
+            snapshot.OverallDetail == dataStatisticsAvailable.OverallDetail),
+    "every typed Data Statistics state remains excluded from aggregate Network Health output");
+
+string networkHealthViewModelSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "ViewModels", "NetworkHealthViewModel.cs"));
+Require(!networkHealthViewModelSource.Contains("EnsureLoadedAsync", StringComparison.Ordinal) &&
+        !networkHealthViewModelSource.Contains("RefreshAsync", StringComparison.Ordinal) &&
+        !networkHealthViewModelSource.Contains("DataStatisticsService", StringComparison.Ordinal) &&
+        networkHealthViewModelSource.Contains("_dataStatistics.CurrentCapabilityFact", StringComparison.Ordinal) &&
+        networkHealthViewModelSource.Contains("nameof(DashboardViewModel.OverviewCoreConditions)", StringComparison.Ordinal) &&
+        !networkHealthViewModelSource.Contains("_dataStatistics.Status", StringComparison.Ordinal),
+    "Network Health remains a read-only Overview projection over accepted sources and preserves the recursion guard");
+string dashboardWindowXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "DashboardWindow.xaml"));
+string networkViewXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "NetworkView.xaml"));
+Require(!File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "NetworkHealthView.xaml")) &&
+        !dashboardWindowXaml.Contains("NetworkHealthButton", StringComparison.Ordinal) &&
+        !networkViewXaml.Contains("<TabItem Header=\"Health\"/>", StringComparison.Ordinal),
+    "the obsolete standalone Network Health destination, page presentation, and Network tab are removed");
+string dashboardHealthProjectionSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Presentation", "DashboardHealthProjection.cs"));
+string networkHealthServiceSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "NetworkHealthService.cs"));
+Require(!dashboardHealthProjectionSource.Contains("DataStatistics", StringComparison.Ordinal) &&
+        !networkHealthServiceSource.Contains("DataStatistics", StringComparison.Ordinal),
+    "Dashboard score and NetworkHealthService timeline/notification evaluation are structurally independent of Data Statistics presentation");
 Require(NetworkHealthViewProjection.Create(Input(DataFreshnessState.Unavailable)).OverallStatus == "Unavailable", "router unavailable");
-NetworkHealthViewSnapshot adGuardUnavailable = NetworkHealthViewProjection.Create(Input(adGuard: AdGuardAvailabilityState.Unavailable));
-Require(adGuardUnavailable.Checks.Single(x => x.Title == "DNS / AdGuard").Status == "Unavailable" && adGuardUnavailable.OverallStatus == "Attention needed", "AdGuard unavailable");
-NetworkHealthViewSnapshot adGuardUnused = NetworkHealthViewProjection.Create(Input(adGuard: AdGuardAvailabilityState.Unavailable, includeAdGuard: false));
-Require(adGuardUnused.Checks.Single(x => x.Title == "DNS / AdGuard").Status == "Not in use" && adGuardUnused.OverallStatus == "Healthy", "optional AdGuard is informational");
-Require(NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Loading)).OverallStatus == "Initializing", "expected AdGuard loading state");
-Require(NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Loading, includeAdGuard: false)).OverallStatus == "Initializing", "optional AdGuard checking state");
-Require(DashboardHealthProjection.Create(new(true, true, false, false, 0, false, 0, 0, false, FirmwareUpdateCheckStatus.UpToDate, string.Empty, string.Empty)).Score == 100, "unused AdGuard is excluded from Dashboard health score");
-Require(DashboardHealthProjection.Create(new(true, true, false, true, 0, false, 0, 0, false, FirmwareUpdateCheckStatus.UpToDate, string.Empty, string.Empty)).Score == 85, "expected AdGuard affects Dashboard health score");
+NetworkHealthViewSnapshot currentAdGuardOptional = NetworkHealthViewProjection.Create(Input(adGuard: AdGuardAvailabilityState.Unavailable, includeAdGuard: false));
+AssertCurrentAdGuardHealthRow(currentAdGuardOptional, "Not in use", RouterPilotStatus.NotAvailable,
+    "AdGuard Home is optional and is not included in the overall health score.", false, "Healthy", RouterPilotStatus.Active, "optional excluded state");
+AssertCoreConditions(currentAdGuardOptional,
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Connected", RouterPilotStatus.Connected));
+NetworkHealthViewSnapshot currentAdGuardOptionalLoading = NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Loading, adGuard: AdGuardAvailabilityState.Unavailable, includeAdGuard: false));
+AssertCurrentAdGuardHealthRow(currentAdGuardOptionalLoading, "Checking", RouterPilotStatus.Pending,
+    "AdGuard Home is optional and is excluded from the overall health score.", false, "Initializing", RouterPilotStatus.Pending, "optional excluded loading state");
+AssertCoreConditions(currentAdGuardOptionalLoading,
+    ("Router", "Connected", RouterPilotStatus.Connected),
+    ("Internet", "Connected", RouterPilotStatus.Connected));
+
+NetworkHealthViewSnapshot currentAdGuardLoading = NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Loading, adGuard: AdGuardAvailabilityState.Unavailable));
+AssertCurrentAdGuardHealthRow(currentAdGuardLoading, "Loading", RouterPilotStatus.Pending,
+    "Waiting for AdGuard status.", true, "Initializing", RouterPilotStatus.Pending, "included loading state");
+NetworkHealthViewSnapshot currentAdGuardStale = NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Stale, adGuard: AdGuardAvailabilityState.Unavailable));
+AssertCurrentAdGuardHealthRow(currentAdGuardStale, "Stale", RouterPilotStatus.Pending,
+    "AdGuard status has not refreshed.", true, "Attention needed", RouterPilotStatus.Pending, "included stale state");
+
+NetworkHealthViewSnapshot currentAdGuardProtected = NetworkHealthViewProjection.Create(Input());
+AssertCurrentAdGuardHealthRow(currentAdGuardProtected, "Protected", RouterPilotStatus.Active,
+    "AdGuard: Running · Filtering: Protected", true, "Healthy", RouterPilotStatus.Active, "available protected state");
+NetworkHealthViewSnapshot currentAdGuardPaused = NetworkHealthViewProjection.Create(Input(adGuardPaused: true));
+AssertCurrentAdGuardHealthRow(currentAdGuardPaused, "Paused", RouterPilotStatus.Pending,
+    "AdGuard: Running · Filtering: Paused", true, "Attention needed", RouterPilotStatus.Pending, "available paused state");
+NetworkHealthViewSnapshot currentAdGuardDisabled = NetworkHealthViewProjection.Create(Input(adGuardProtected: false));
+AssertCurrentAdGuardHealthRow(currentAdGuardDisabled, "Disabled", RouterPilotStatus.Disabled,
+    "AdGuard: Running · Filtering: Disabled", true, "Attention needed", RouterPilotStatus.Pending, "available disabled state");
+NetworkHealthViewSnapshot currentAdGuardProtectionUnknown = NetworkHealthViewProjection.Create(Input(adGuardProtectionKnown: false));
+AssertCurrentAdGuardHealthRow(currentAdGuardProtectionUnknown, "Protection state unavailable", RouterPilotStatus.Pending,
+    "AdGuard Home is running; protection state is not yet available.", true, "Attention needed", RouterPilotStatus.Pending, "available protection-not-established state");
+
+NetworkHealthViewSnapshot currentAdGuardNotConfigured = NetworkHealthViewProjection.Create(Input(adGuard: AdGuardAvailabilityState.NotConfigured));
+NetworkHealthViewSnapshot currentAdGuardAuthenticationFailed = NetworkHealthViewProjection.Create(Input(adGuard: AdGuardAvailabilityState.AuthenticationFailed));
+NetworkHealthViewSnapshot currentAdGuardUnavailable = NetworkHealthViewProjection.Create(Input(adGuard: AdGuardAvailabilityState.Unavailable));
+AssertCurrentAdGuardHealthRow(currentAdGuardNotConfigured, "Not configured", RouterPilotStatus.Error,
+    "AdGuard Home is not configured for Router Health.", true,
+    "Attention needed", RouterPilotStatus.Pending, "not-configured state");
+AssertCurrentAdGuardHealthRow(currentAdGuardAuthenticationFailed, "Authentication failed", RouterPilotStatus.Error,
+    "RouterPilot could not authenticate with AdGuard Home.", true,
+    "Attention needed", RouterPilotStatus.Pending, "authentication-failed state");
+AssertCurrentAdGuardHealthRow(currentAdGuardUnavailable, "Unavailable", RouterPilotStatus.Error,
+    "AdGuard Home is configured for Router Health but is currently unavailable.", true,
+    "Attention needed", RouterPilotStatus.Pending, "unavailable state");
+Require(currentAdGuardNotConfigured.Checks.Single(check => check.Title == "DNS / AdGuard").Status == "Not configured" &&
+        currentAdGuardAuthenticationFailed.Checks.Single(check => check.Title == "DNS / AdGuard").Status == "Authentication failed" &&
+        currentAdGuardUnavailable.Checks.Single(check => check.Title == "DNS / AdGuard").Status == "Unavailable",
+    "Network Health intentionally distinguishes configured, authentication, and generic availability outcomes without changing severity or aggregate behavior");
+
+NetworkHealthViewSnapshot currentAdGuardUnavailableWhileLoading = NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Loading, adGuard: AdGuardAvailabilityState.Unavailable));
+NetworkHealthViewSnapshot currentAdGuardUnavailableWhileStale = NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Stale, adGuard: AdGuardAvailabilityState.Unavailable));
+AssertCurrentAdGuardHealthRow(currentAdGuardUnavailableWhileLoading, "Loading", RouterPilotStatus.Pending,
+    "Waiting for AdGuard status.", true, "Initializing", RouterPilotStatus.Pending, "Loading precedence over unavailable availability");
+AssertCurrentAdGuardHealthRow(currentAdGuardUnavailableWhileStale, "Stale", RouterPilotStatus.Pending,
+    "AdGuard status has not refreshed.", true, "Attention needed", RouterPilotStatus.Pending, "Stale precedence over unavailable availability");
+NetworkHealthViewSnapshot currentAdGuardFreshnessUnavailable = NetworkHealthViewProjection.Create(Input(adGuardFreshness: DataFreshnessState.Unavailable));
+AssertCoreConditions(currentAdGuardProtected, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(currentAdGuardPaused, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Paused", RouterPilotStatus.Pending));
+AssertCoreConditions(currentAdGuardDisabled, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Disabled", RouterPilotStatus.Disabled));
+AssertCoreConditions(currentAdGuardProtectionUnknown, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Protection state unavailable", RouterPilotStatus.Pending));
+AssertCoreConditions(currentAdGuardNotConfigured, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Not configured", RouterPilotStatus.Error));
+AssertCoreConditions(currentAdGuardAuthenticationFailed, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Authentication failed", RouterPilotStatus.Error));
+AssertCoreConditions(currentAdGuardUnavailable, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Unavailable", RouterPilotStatus.Error));
+AssertCoreConditions(currentAdGuardUnavailableWhileLoading, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Loading", RouterPilotStatus.Pending));
+AssertCoreConditions(currentAdGuardUnavailableWhileStale, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Stale", RouterPilotStatus.Pending));
+AssertCoreConditions(currentAdGuardFreshnessUnavailable, ("Router", "Connected", RouterPilotStatus.Connected), ("Internet", "Connected", RouterPilotStatus.Connected), ("AdGuard", "Protected", RouterPilotStatus.Active));
+AssertCoreConditions(new NetworkHealthViewSnapshot("Healthy", RouterPilotStatus.Active, string.Empty,
+    [new("Router", "Unrecognised", string.Empty, RouterPilotStatus.NotAvailable, "overview", true)]),
+    ("Router", "Unrecognised", RouterPilotStatus.NotAvailable));
+AssertCurrentAdGuardHealthRow(currentAdGuardFreshnessUnavailable, "Protected", RouterPilotStatus.Active,
+    "AdGuard: Running · Filtering: Protected", true, "Healthy", RouterPilotStatus.Active, "freshness-unavailable input falls through to available protection state");
+
+string currentProjectionSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Presentation", "NetworkHealthViewProjection.cs"));
+string routerSwitchSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "RouterSwitchCoordinator.cs"));
+string dashboardRefreshSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "DashboardWindow.xaml.cs"));
+Require(!currentProjectionSource.Contains("AdGuardService", StringComparison.Ordinal) &&
+        !currentProjectionSource.Contains("RefreshAsync", StringComparison.Ordinal) &&
+        !currentProjectionSource.Contains("SetApplicationContentProtectionAsync", StringComparison.Ordinal) &&
+        routerSwitchSource.Contains("_adGuard.SetState(AdGuardAvailabilityState.Unavailable)", StringComparison.Ordinal) &&
+        dashboardRefreshSource.Contains("ThrowIfRouterSessionChanged(routerSession)", StringComparison.Ordinal) &&
+        dashboardRefreshSource.Contains("ThrowIfResumeGenerationChanged(resumeGeneration)", StringComparison.Ordinal),
+    "current AdGuard Network Health projection is read-only and existing reset/session guards own availability publication");
+Require(DashboardHealthProjection.Create(new(true, true, false, false, 0, false, 0, 0, false, FirmwareUpdateCheckStatus.UpToDate, string.Empty)).Score == 100, "unused AdGuard is excluded from Dashboard health score");
+Require(DashboardHealthProjection.Create(new(true, true, false, true, 0, false, 0, 0, false, FirmwareUpdateCheckStatus.UpToDate, string.Empty)).Score == 85, "expected AdGuard affects Dashboard health score");
 NetworkHealthViewSnapshot disconnectedVpn = NetworkHealthViewProjection.Create(Input(vpn: "Disconnected"));
 Require(disconnectedVpn.Checks.Single(x => x.Title == "VPN").Status == "Disconnected" && disconnectedVpn.OverallStatus == "Healthy", "VPN disconnected is informational");
 Require(NetworkHealthViewProjection.Create(Input(vpnConfigured: false)).OverallStatus == "Healthy", "VPN not configured is informational");
 Require(NetworkHealthViewProjection.Create(Input(vpn: "Authentication failed")).OverallStatus == "Attention needed", "VPN explicit failure affects health");
 Require(NetworkHealthViewProjection.Create(Input(vpn: "Connection did not complete")).OverallStatus == "Attention needed", "VPN failed tunnel affects health");
-Require(NetworkHealthViewProjection.Create(Input(stats: RouterPilotStatus.Disabled)).Checks.Single(x => x.Title == "Data Statistics").Status == "Disabled", "statistics disabled");
+Require(NetworkHealthViewProjection.Create(Input(statsFact: Fact(DataStatisticsCapabilitySupport.Supported, DataStatisticsOperatingState.Disabled, DataStatisticsReadAvailability.NotReadBecauseDisabled))).Checks.Single(x => x.Title == "Data Statistics").Status == "Disabled", "statistics disabled");
 Require(NetworkHealthViewProjection.Create(Input(DataFreshnessState.Stale)).Checks.Single(x => x.Title == "Router").Status == "Stale", "stale state");
-Require(NetworkHealthViewProjection.Create(Input(statsLoaded: false)).Checks.Single(x => x.Title == "Data Statistics").Status == "Not loaded", "partial state");
+Require(NetworkHealthViewProjection.Create(Input(statsLoaded: false) with { DataStatisticsCapabilityFact = null }).Checks.Single(x => x.Title == "Data Statistics").Status == "Not loaded", "reset state remains not loaded");
 Require(NetworkHealthViewProjection.Create(Input(DataFreshnessState.Loading)).OverallStatus == "Initializing", "loading state");
 Require(NetworkHealthViewProjection.Create(Input(wifi: DataFreshnessState.Loading)).OverallStatus != "Healthy", "Wi-Fi loading state");
 Require(NetworkHealthViewProjection.Create(Input(wifi: DataFreshnessState.Stale)).OverallStatus != "Healthy", "Wi-Fi stale state");
@@ -387,8 +615,8 @@ Require(firmwareUpToDate.NavigationTarget == NetworkHealthNavigationTarget.Route
 Require(nameof(NetworkHealthViewInput.RouterFirmwareVersion) == "RouterFirmwareVersion", "Network Health has no LuCI firmware input.");
 Require(NetworkHealthNavigationTarget.ForDataFreshness([new DataFreshnessInfo("Clients", null, null, DataFreshnessState.Stale, TimeSpan.FromSeconds(10))]) == NetworkHealthNavigationTarget.Clients,
     "a client refresh issue opens Clients rather than recreating Overview");
-Require(NetworkHealthNavigationTarget.ForDataFreshness([new DataFreshnessInfo("Clients", null, null, DataFreshnessState.Stale, TimeSpan.FromSeconds(10)), new DataFreshnessInfo("VPN", null, null, DataFreshnessState.Stale, TimeSpan.FromSeconds(30))]) == NetworkHealthNavigationTarget.NetworkHealth,
-    "an aggregate refresh issue opens Network Health details");
+Require(NetworkHealthNavigationTarget.ForDataFreshness([new DataFreshnessInfo("Clients", null, null, DataFreshnessState.Stale, TimeSpan.FromSeconds(10)), new DataFreshnessInfo("VPN", null, null, DataFreshnessState.Stale, TimeSpan.FromSeconds(30))]) == NetworkHealthNavigationTarget.Overview,
+    "an aggregate refresh issue opens Overview's health summary");
 Require(NetworkHealthNavigationTarget.ForDataFreshnessSource("Wi-Fi") == NetworkHealthNavigationTarget.Wifi &&
     NetworkHealthNavigationTarget.ForDataFreshnessSource("DHCP") == NetworkHealthNavigationTarget.Dhcp &&
     NetworkHealthNavigationTarget.ForDataFreshnessSource("VPN") == NetworkHealthNavigationTarget.Vpn,
@@ -397,6 +625,14 @@ Require(healthy.Checks.All(check => check.HasNavigationTarget) &&
     NetworkHealthNavigationTarget.IsSupported(NetworkHealthNavigationTarget.Router) &&
     NetworkHealthNavigationTarget.IsSupported(NetworkHealthNavigationTarget.Health),
     "every rendered Router Health View target is a supported Dashboard destination");
+string globalSearchSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "ViewModels", "GlobalSearchViewModel.cs"));
+string navigationSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "DashboardWindow.xaml.cs"));
+Require(!globalSearchSource.Contains("(\"Open Network Health\"", StringComparison.Ordinal) &&
+        !globalSearchSource.Contains("(\"Network Health\", \"Overview page\"", StringComparison.Ordinal) &&
+        globalSearchSource.Contains("(\"Port Forwarding\", \"Network page\"", StringComparison.Ordinal) &&
+        navigationSource.Contains("case \"network-health\":", StringComparison.Ordinal) &&
+        navigationSource.Contains("case \"health\":", StringComparison.Ordinal),
+    "global search removes the obsolete health destination and Port Forwarding resolves through Network while legacy health targets remain routable");
 using ServiceProvider services = new ServiceCollection().AddSingleton<DashboardViewModel>().BuildServiceProvider();
 Require(ReferenceEquals(services.GetRequiredService<DashboardViewModel>(), services.GetRequiredService<DashboardViewModel>()), "Dashboard ViewModel DI registration must be authoritative.");
 
@@ -833,6 +1069,47 @@ static void RequireThrows(Action action, string message)
     throw new InvalidOperationException(message);
 }
 
+static void AssertDataStatisticsHealthRow(
+    NetworkHealthViewSnapshot snapshot,
+    string expectedStatus,
+    RouterPilotStatus expectedSeverity,
+    string expectedDetail,
+    string scenario)
+{
+    NetworkHealthViewCheck check = snapshot.Checks.Single(item => item.Title == "Data Statistics");
+    Require(check.Status == expectedStatus && check.Severity == expectedSeverity &&
+        check.Detail == expectedDetail && check.NavigationTarget == "analytics" &&
+        check.HasNavigationTarget && !check.AffectsOverall,
+        $"typed {scenario} retains exact Data Statistics health row text, severity, navigation, and non-scoring behavior");
+}
+
+static void AssertCoreConditions(NetworkHealthViewSnapshot snapshot,
+    params (string Title, string Status, RouterPilotStatus Severity)[] expected)
+{
+    IReadOnlyList<NetworkHealthCoreCondition> conditions = NetworkHealthViewProjection.CreateCoreConditions(snapshot);
+    Require(conditions.Count == expected.Length && conditions.Zip(expected).All(pair =>
+            pair.First.Title == pair.Second.Title && pair.First.Status == pair.Second.Status && pair.First.Severity == pair.Second.Severity),
+        "core-condition summary preserves accepted Router, Internet, and participating AdGuard row semantics in fixed order");
+}
+
+static void AssertCurrentAdGuardHealthRow(
+    NetworkHealthViewSnapshot snapshot,
+    string expectedStatus,
+    RouterPilotStatus expectedSeverity,
+    string expectedDetail,
+    bool expectedAffectsOverall,
+    string expectedOverallStatus,
+    RouterPilotStatus expectedOverallSeverity,
+    string scenario)
+{
+    NetworkHealthViewCheck check = snapshot.Checks.Single(item => item.Title == "DNS / AdGuard");
+    Require(check.Status == expectedStatus && check.Severity == expectedSeverity &&
+        check.Detail == expectedDetail && check.NavigationTarget == "protection" &&
+        check.HasNavigationTarget && check.AffectsOverall == expectedAffectsOverall &&
+        snapshot.OverallStatus == expectedOverallStatus && snapshot.OverallSeverity == expectedOverallSeverity,
+        $"current {scenario} retains exact AdGuard Network Health row and aggregate presentation");
+}
+
 static Task RunOnDispatcherAsync(Func<Dispatcher, Task> action)
 {
     var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -892,4 +1169,18 @@ sealed class FakeSqmManagementService : ISqmManagementService
         ApplyCount++;
         return Task.FromResult(_applyResult);
     }
+}
+
+
+sealed class UnconfiguredActiveRouterContext : IActiveRouterContext
+{
+    public RouterProfile CurrentProfile => throw new InvalidOperationException("No active router profile is configured.");
+    public string CurrentProfileId => throw new InvalidOperationException("No active router profile is configured.");
+    public bool TryGetCurrentProfileId(out string profileId)
+    {
+        profileId = string.Empty;
+        return false;
+    }
+    public long Version => 0;
+    public void InvalidateSession() { }
 }

@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Globalization;
+using System.Net;
 using System.Windows.Data;
 using System.Linq;
 using System.Threading;
@@ -32,13 +34,20 @@ namespace RouterPilot.ViewModels
         private readonly ClientInventoryState _clientInventory;
         private readonly ProtectionStateLoader _stateLoader;
         private readonly AdGuardRefreshEpoch _refreshEpoch = new();
+        private readonly SemaphoreSlim _ruleMutationGate = new(1, 1);
+        private readonly SemaphoreSlim _policyCheckGate = new(3, 3);
+        private readonly HashSet<string> _policyChecksInFlight = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, (DomainPolicyState State, string Reason, DateTimeOffset Expires)> _policyCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly DispatcherTimer _timer;
         private readonly SemaphoreSlim _protectionStateGate = new(1, 1);
         private readonly CancellationTokenSource _disposalCancellation = new();
         private readonly object _disposeLock = new();
         private Task? _disposeTask;
         private bool _disposed;
+        private string _queryLogProfileId = string.Empty;
+        private long _queryLogContextVersion = -1;
         private bool _isBusy;
+        private bool _isDomainPolicyMutationPending;
         private bool _isAdGuardAvailable = true;
         private bool _isInitialising;
         private RouterPilotStatus _protectionStatus = RouterPilotStatus.Pending;
@@ -70,7 +79,12 @@ namespace RouterPilot.ViewModels
         private string _topBlockedDomain = "No blocked domains yet";
         private bool _hasTopBlockedDomain;
         private string _queryLogSearch = "";
-        private bool _showBlockedQueriesOnly;
+        private string _queryLogDomainFilter = "";
+        private string _queryLogClientAddressFilter = "";
+        private string _selectedQueryLogClient = "All clients";
+        private string _queryLogResultFilter = "All results";
+        private QueryLogEntry? _queryDetailsEntry;
+        private bool _isQueryDetailsOpen;
         private string _queryLogStatus = "Loading recent DNS activity...";
         private string _filterRulesSearch = "";
         private string _filterRulesType = "All";
@@ -96,6 +110,7 @@ namespace RouterPilot.ViewModels
             IClientDisplayNameService displayNames,
             ClientInventoryState clientInventory)
         {
+            ThemeService.ThemeChanged += ThemeChanged;
             _routerManagerProvider = routerManagerProvider;
             _activeRouter = activeRouter;
             _protectionNotificationTracker = protectionNotificationTracker;
@@ -104,6 +119,7 @@ namespace RouterPilot.ViewModels
             _serviceCatalogue = serviceCatalogue;
             _adGuardMaintenanceStateService = adGuardMaintenanceStateService;
             _adGuardAvailabilityService = adGuardAvailabilityService;
+            _adGuardAvailabilityService.PropertyChanged += AdGuardAvailabilityService_PropertyChanged;
             _notificationService = notificationService;
             _displayNames = displayNames;
             _clientInventory = clientInventory;
@@ -111,6 +127,7 @@ namespace RouterPilot.ViewModels
             _adGuardMaintenanceStateService.PropertyChanged += (_, _) =>
             {
                 OnPropertyChanged(nameof(ControlsEnabled));
+                OnPropertyChanged(nameof(AdGuardConnectionDisplay));
                 NotifyCommands();
             };
             Schedules = schedules;
@@ -124,15 +141,16 @@ namespace RouterPilot.ViewModels
                 () => !IsBusy);
             EnableProtectionCommand = new AsyncRelayCommand(() => RunStatusActionAsync("Enabling protection...", "Protection enabled.", r => r.EnableProtectionAsync(), processNotification: true), () => ControlsEnabled);
             DisableProtectionCommand = new AsyncRelayCommand(DisableProtectionAsync, () => ControlsEnabled);
-            ResumeProtectionCommand = new AsyncRelayCommand(() => RunStatusActionAsync("Resuming protection...", "Protection resumed.", r => r.ResumeProtectionAsync()), () => !IsBusy);
+            ResumeProtectionCommand = new AsyncRelayCommand(() => RunStatusActionAsync("Resuming protection...", "Protection resumed.", r => r.ResumeProtectionAsync()), () => ControlsEnabled && IsProtectionPaused);
             Pause30Command = new AsyncRelayCommand(() => PauseAsync(TimeSpan.FromMinutes(30)), () => !IsBusy);
             Pause1HourCommand = new AsyncRelayCommand(() => PauseAsync(TimeSpan.FromHours(1)), () => !IsBusy);
             Pause4HoursCommand = new AsyncRelayCommand(() => PauseAsync(TimeSpan.FromHours(4)), () => !IsBusy);
             PauseUntilTomorrowCommand = new AsyncRelayCommand(PauseUntilTomorrowAsync, () => !IsBusy);
+            PauseSelectedCommand = new AsyncRelayCommand(PauseSelectedAsync, () => ControlsEnabled);
             ApplyStandardProfileCommand = new AsyncRelayCommand(() => ApplyProfileAsync("Standard", true, true, false, false, true), () => ControlsEnabled);
             ApplyFamilyProfileCommand = new AsyncRelayCommand(() => ApplyProfileAsync("Family", true, true, true, true, true), () => ControlsEnabled);
             ApplyPrivacyProfileCommand = new AsyncRelayCommand(() => ApplyProfileAsync("Privacy", true, true, false, true, false), () => ControlsEnabled);
-            SaveBlockedServicesCommand = new AsyncRelayCommand(SaveBlockedServicesAsync, () => ControlsEnabled);
+            SaveBlockedServicesCommand = new AsyncRelayCommand(SaveBlockedServicesAsync, () => ControlsEnabled && HasPendingBlockedServiceChanges);
             SelectAllServicesCommand = new RelayCommand(() => SetAllBlockedServices(true), () => ControlsEnabled);
             ClearAllServicesCommand = new RelayCommand(() => SetAllBlockedServices(false), () => ControlsEnabled);
             BlockedServiceCategories.Add("All categories");
@@ -161,6 +179,8 @@ namespace RouterPilot.ViewModels
             UpdateAllBlocklistsCommand = new AsyncRelayCommand(UpdateAllBlocklistsAsync, () => ControlsEnabled && BlocklistsLoaded);
         }
 
+        private void ThemeChanged(object? sender, EventArgs e) => OnPropertyChanged(nameof(StatusColour));
+
         public ObservableCollection<BlockedServiceItem> BlockedServices { get; } = new();
         public AdGuardServiceScheduleViewModel Schedules { get; }
         public ObservableCollection<string> BlockedServiceCategories { get; } = new();
@@ -169,11 +189,22 @@ namespace RouterPilot.ViewModels
         public ICollectionView FilteringRulesView { get; }
         public ObservableCollection<DnsRewriteRule> DnsRewrites { get; } = new();
         public ObservableCollection<QueryLogEntry> QueryLogEntries { get; } = new();
+        public ObservableCollection<string> QueryLogClientOptions { get; } = new() { "All clients" };
         public ICollectionView QueryLogView { get; }
         public ObservableCollection<AdGuardBlocklist> Blocklists { get; } = new();
         public ICollectionView BlocklistsView { get; }
 
         public bool IsBusy { get => _isBusy; private set { if (SetProperty(ref _isBusy, value)) { OnPropertyChanged(nameof(ControlsEnabled)); NotifyCommands(); } } }
+        public bool IsDomainPolicyMutationPending
+        {
+            get => _isDomainPolicyMutationPending;
+            set
+            {
+                if (!SetProperty(ref _isDomainPolicyMutationPending, value)) return;
+                foreach (QueryLogEntry entry in QueryLogEntries)
+                    entry.IsDomainPolicyCheckPending = value;
+            }
+        }
         public bool ControlsEnabled => !IsBusy && IsAdGuardAvailable &&
             _adGuardMaintenanceStateService.State != AdGuardMaintenanceState.Restarting;
         public bool IsAdGuardAvailable
@@ -206,9 +237,20 @@ namespace RouterPilot.ViewModels
                 NotifyCommands();
             }
         }
-        public string AdGuardAvailabilityMessage => IsAdGuardAvailable
-            ? string.Empty
-            : "AdGuard Home is unavailable. Router monitoring remains active.";
+        public string AdGuardAvailabilityMessage => _adGuardAvailabilityService.State switch
+        {
+            AdGuardAvailabilityState.Available => string.Empty,
+            AdGuardAvailabilityState.Connecting => "Connecting to AdGuard Home using the active router profile.",
+            AdGuardAvailabilityState.AuthenticationFailed => "AdGuard Home authentication failed. Router monitoring remains active.",
+            _ => "AdGuard Home is unavailable. Router monitoring remains active."
+        };
+        public string AdGuardConnectionDisplay => _adGuardAvailabilityService.State switch
+        {
+            AdGuardAvailabilityState.Available => "Connected",
+            AdGuardAvailabilityState.Connecting => "Connecting",
+            AdGuardAvailabilityState.AuthenticationFailed => "Authentication failed",
+            _ => "Unavailable"
+        };
         public string DnsObservabilityText => !IsAdGuardAvailable
             ? "Unavailable — AdGuard Home telemetry is unavailable. Router DNS may still be operating normally."
             : QueryLogEnabled
@@ -216,8 +258,46 @@ namespace RouterPilot.ViewModels
                 : "Limited — AdGuard query logging is disabled, so client DNS activity may not be visible.";
         public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
         public string StatusColour => RouterPilotStatusPresentation.Colour(_protectionStatus);
-        public string StatusDetail { get => _statusDetail; private set => SetProperty(ref _statusDetail, value); }
-        public string Remaining { get => _remaining; private set => SetProperty(ref _remaining, value); }
+        public string StatusDetail
+        {
+            get => _statusDetail;
+            private set
+            {
+                if (SetProperty(ref _statusDetail, value))
+                    OnPropertyChanged(nameof(ProtectionHeroDetail));
+            }
+        }
+        public string ProtectionHeroStatus => _adGuardAvailabilityService.State switch
+        {
+            AdGuardAvailabilityState.Connecting => "Connecting",
+            AdGuardAvailabilityState.NotConfigured => "Not configured",
+            AdGuardAvailabilityState.AuthenticationFailed => "Authentication failed",
+            AdGuardAvailabilityState.Unavailable when _protectionStatus == RouterPilotStatus.Pending => "Checking",
+            AdGuardAvailabilityState.Unavailable => "Unavailable",
+            _ => StatusText
+        };
+        public string ProtectionHeroDetail => _adGuardAvailabilityService.State switch
+        {
+            AdGuardAvailabilityState.Connecting => "Connecting to AdGuard Home using the active router profile.",
+            AdGuardAvailabilityState.NotConfigured => "RouterPilot does not have usable AdGuard Home configuration for this router.",
+            AdGuardAvailabilityState.AuthenticationFailed => "RouterPilot reached AdGuard Home but could not authenticate.",
+            AdGuardAvailabilityState.Unavailable when _protectionStatus == RouterPilotStatus.Pending => "Checking the current AdGuard Home protection state.",
+            AdGuardAvailabilityState.Unavailable => "AdGuard Home is configured but currently unavailable.",
+            _ => StatusDetail
+        };
+        public string Remaining
+        {
+            get => _remaining;
+            private set
+            {
+                if (!SetProperty(ref _remaining, value)) return;
+                OnPropertyChanged(nameof(IsProtectionPaused));
+                ResumeProtectionCommand.NotifyCanExecuteChanged();
+            }
+        }
+        public bool IsProtectionPaused => _protectionStatus == RouterPilotStatus.Disabled && !string.IsNullOrWhiteSpace(Remaining);
+        public ObservableCollection<string> PauseDurationOptions { get; } = new() { "30 minutes", "1 hour", "4 hours", "Until tomorrow" };
+        public string SelectedPauseDuration { get; set; } = "30 minutes";
         public string Message { get => _message; private set => SetProperty(ref _message, value); }
         public void SetMessage(string message) => Message = message;
         public string BlockedServicesStatus { get => _blockedServicesStatus; private set => SetProperty(ref _blockedServicesStatus, value); }
@@ -232,7 +312,11 @@ namespace RouterPilot.ViewModels
                     BlockedServicesView.Refresh();
             }
         }
-        public string BlockedServicesSelectionSummary => $"{BlockedServices.Count(s => s.IsBlocked)} selected";
+        public string BlockedServicesSelectionSummary => BlockedServices.Count == 0
+            ? "Service state unavailable"
+            : $"{BlockedServices.Count(s => s.SavedIsBlocked)} blocked · {BlockedServices.Count(s => s.HasPendingChange)} pending";
+        public bool HasPendingBlockedServiceChanges => BlockedServices.Any(service =>
+            service.IsBlocked != _blockedConfig.EnabledIds.Contains(service.Id));
         public string ProfileName { get => _profileName; private set => SetProperty(ref _profileName, value); }
         public string TotalQueriesText { get => _totalQueriesText; private set => SetProperty(ref _totalQueriesText, value); }
         public string BlockedQueriesText { get => _blockedQueriesText; private set => SetProperty(ref _blockedQueriesText, value); }
@@ -240,16 +324,194 @@ namespace RouterPilot.ViewModels
         public string TopBlockedDomain { get => _topBlockedDomain; private set => SetProperty(ref _topBlockedDomain, value); }
         public bool HasTopBlockedDomain { get => _hasTopBlockedDomain; private set => SetProperty(ref _hasTopBlockedDomain, value); }
         public string QueryLogSearch { get => _queryLogSearch; set { if (SetProperty(ref _queryLogSearch, value)) QueryLogView.Refresh(); } }
-        public bool ShowBlockedQueriesOnly { get => _showBlockedQueriesOnly; set { if (SetProperty(ref _showBlockedQueriesOnly, value)) QueryLogView.Refresh(); } }
+        public string QueryLogDomainFilter { get => _queryLogDomainFilter; set { if (SetProperty(ref _queryLogDomainFilter, value)) QueryLogView.Refresh(); } }
+        public string QueryLogClientAddressFilter { get => _queryLogClientAddressFilter; private set { if (SetProperty(ref _queryLogClientAddressFilter, value)) QueryLogView.Refresh(); } }
+        public string SelectedQueryLogClient
+        {
+            get => _selectedQueryLogClient;
+            set
+            {
+                value ??= "All clients";
+                if (!SetProperty(ref _selectedQueryLogClient, value)) return;
+                if (!string.Equals(value, "Selected device", StringComparison.OrdinalIgnoreCase))
+                    QueryLogClientAddressFilter = string.Empty;
+                QueryLogView.Refresh();
+            }
+        }
+        public string QueryLogResultFilter { get => _queryLogResultFilter; set { value ??= "All results"; if (SetProperty(ref _queryLogResultFilter, value)) QueryLogView.Refresh(); } }
+        public QueryLogEntry? QueryDetailsEntry { get => _queryDetailsEntry; private set => SetProperty(ref _queryDetailsEntry, value); }
+        public bool IsQueryDetailsOpen { get => _isQueryDetailsOpen; private set => SetProperty(ref _isQueryDetailsOpen, value); }
+        public void ShowQueryDetails(QueryLogEntry? entry)
+        {
+            QueryDetailsEntry = entry;
+            IsQueryDetailsOpen = entry is not null;
+        }
+        public void CloseQueryDetails() => IsQueryDetailsOpen = false;
+
+        public void ApplyQueryLogNavigation(string? domain = null, string? clientAddress = null)
+        {
+            QueryLogSearch = string.Empty;
+            QueryLogDomainFilter = domain?.Trim() ?? string.Empty;
+            QueryLogClientAddressFilter = clientAddress?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(clientAddress) && !QueryLogClientOptions.Contains("Selected device", StringComparer.OrdinalIgnoreCase))
+                QueryLogClientOptions.Add("Selected device");
+            SelectedQueryLogClient = string.IsNullOrWhiteSpace(clientAddress) ? "All clients" : "Selected device";
+            QueryLogResultFilter = "All results";
+            ShowQueryDetails(null);
+        }
+
+        public async Task EnsureCurrentDomainPolicyAsync(QueryLogEntry entry)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Domain) || _disposed) return;
+            string domain = entry.Domain.Trim().TrimEnd('.').ToLowerInvariant();
+            string client = ClientIdentity.NormalizeEndpoint(entry.ClientAddress);
+            string profileId = _activeRouter.CurrentProfileId;
+            long contextVersion = _activeRouter.Version;
+            string key = profileId + "\u001f" + contextVersion.ToString(CultureInfo.InvariantCulture) + "\u001f" + domain + "\u001f" + client;
+            if (_policyCache.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+            {
+                ApplyCurrentPolicy(domain, client, cached.State, cached.Reason);
+                return;
+            }
+            if (!_policyChecksInFlight.Add(key)) return;
+
+            CancellationToken token = _activationCancellation?.Token ?? _disposalCancellation.Token;
+            ApplyCurrentPolicy(domain, client, DomainPolicyState.Unknown, "Checking current AdGuard policy…", pending: true);
+            try
+            {
+                await _policyCheckGate.WaitAsync(token);
+                try
+                {
+                    RouterManager router = await _routerManagerProvider.GetRouterManagerAsync(token);
+                    (bool? IsBlocked, string Reason) result = await router.CheckHostFilteringAsync(domain, client, token);
+                    token.ThrowIfCancellationRequested();
+                    if (_disposed || profileId != _activeRouter.CurrentProfileId || contextVersion != _activeRouter.Version)
+                        return;
+
+                    DomainPolicyState state = result.IsBlocked switch
+                    {
+                        false => DomainPolicyState.Allowed,
+                        true when result.Reason.Equals("FilteredBlackList", StringComparison.OrdinalIgnoreCase) ||
+                                  result.Reason.Equals("FilteredRule", StringComparison.OrdinalIgnoreCase) => DomainPolicyState.Blocked,
+                        true => DomainPolicyState.BlockedByUnsupportedPolicy,
+                        _ => DomainPolicyState.Unknown
+                    };
+                    _policyCache[key] = (state, result.Reason, DateTimeOffset.UtcNow.AddSeconds(30));
+                    ApplyCurrentPolicy(domain, client, state, result.Reason);
+                }
+                finally { _policyCheckGate.Release(); }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch
+            {
+                if (!_disposed && profileId == _activeRouter.CurrentProfileId && contextVersion == _activeRouter.Version)
+                    ApplyCurrentPolicy(domain, client, DomainPolicyState.Unknown, "Current AdGuard policy is unavailable.");
+            }
+            finally { _policyChecksInFlight.Remove(key); }
+        }
+
+        public async Task<bool> RefreshCurrentDomainPolicyAsync(QueryLogEntry entry)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Domain) || _disposed) return false;
+            string profileId = _activeRouter.CurrentProfileId;
+            long contextVersion = _activeRouter.Version;
+            CancellationToken token = _activationCancellation?.Token ?? _disposalCancellation.Token;
+            try
+            {
+                RouterManager router = await _routerManagerProvider.GetRouterManagerAsync(token);
+                (bool? IsBlocked, string Reason) result = await router.CheckHostFilteringAsync(
+                    entry.Domain.Trim().TrimEnd('.'), ClientIdentity.NormalizeEndpoint(entry.ClientAddress), token);
+                token.ThrowIfCancellationRequested();
+                if (_disposed || profileId != _activeRouter.CurrentProfileId || contextVersion != _activeRouter.Version)
+                    return false;
+
+                DomainPolicyState state = result.IsBlocked switch
+                {
+                    false => DomainPolicyState.Allowed,
+                    true when result.Reason.Equals("FilteredBlackList", StringComparison.OrdinalIgnoreCase) ||
+                              result.Reason.Equals("FilteredRule", StringComparison.OrdinalIgnoreCase) => DomainPolicyState.Blocked,
+                    true => DomainPolicyState.BlockedByUnsupportedPolicy,
+                    _ => DomainPolicyState.Unknown
+                };
+                ApplyCurrentPolicy(entry.Domain.Trim().TrimEnd('.').ToLowerInvariant(),
+                    ClientIdentity.NormalizeEndpoint(entry.ClientAddress), state, result.Reason);
+                return state is DomainPolicyState.Allowed or DomainPolicyState.Blocked;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
+            catch
+            {
+                if (profileId == _activeRouter.CurrentProfileId && contextVersion == _activeRouter.Version)
+                    ApplyCurrentPolicy(entry.Domain.Trim().TrimEnd('.').ToLowerInvariant(),
+                        ClientIdentity.NormalizeEndpoint(entry.ClientAddress), DomainPolicyState.Unknown,
+                        "Current AdGuard policy is unavailable.");
+                return false;
+            }
+        }
+
+        private void ApplyCurrentPolicy(string domain, string client, DomainPolicyState state, string reason, bool pending = false)
+        {
+            foreach (QueryLogEntry item in QueryLogEntries.Where(item =>
+                         string.Equals(item.Domain.Trim().TrimEnd('.'), domain, StringComparison.OrdinalIgnoreCase) &&
+                         string.Equals(ClientIdentity.NormalizeEndpoint(item.ClientAddress), client, StringComparison.OrdinalIgnoreCase)))
+            {
+                item.CurrentDomainPolicy = state;
+                item.IsDomainPolicyCheckPending = pending || IsDomainPolicyMutationPending;
+                item.CurrentDomainPolicyToolTip = state switch
+                {
+                    DomainPolicyState.Allowed => "Current AdGuard policy allows this domain. Click to review adding a network-wide block rule.",
+                    DomainPolicyState.Blocked => "Current AdGuard policy blocks this domain through a rule that can be overridden. Click to review an exception.",
+                    DomainPolicyState.BlockedByUnsupportedPolicy => $"Currently blocked by {reason}; this policy cannot be safely changed with a domain rule.",
+                    _ => reason
+                };
+            }
+        }
+
+        public void InvalidateCurrentDomainPolicy(string domain)
+        {
+            string normalized = domain.Trim().TrimEnd('.');
+            string suffix = "\u001f" + normalized + "\u001f";
+            foreach (string key in _policyCache.Keys.Where(key => key.Contains(suffix, StringComparison.OrdinalIgnoreCase)).ToArray())
+                _policyCache.Remove(key);
+            foreach (QueryLogEntry item in QueryLogEntries.Where(item => string.Equals(item.Domain.Trim().TrimEnd('.'), normalized, StringComparison.OrdinalIgnoreCase)))
+            {
+                item.CurrentDomainPolicy = DomainPolicyState.Unknown;
+                item.CurrentDomainPolicyToolTip = "Refreshing current AdGuard policy…";
+                _ = EnsureCurrentDomainPolicyAsync(item);
+            }
+        }
         public string QueryLogStatus { get => _queryLogStatus; private set => SetProperty(ref _queryLogStatus, value); }
         public string FilterRulesSearch { get => _filterRulesSearch; set { if (SetProperty(ref _filterRulesSearch, value)) FilteringRulesView.Refresh(); } }
         public string FilterRulesType { get => _filterRulesType; set { if (SetProperty(ref _filterRulesType, value)) FilteringRulesView.Refresh(); } }
-        public bool HasFilteringRulesData { get => _hasFilteringRulesData; private set => SetProperty(ref _hasFilteringRulesData, value); }
-        public bool BlocklistsLoaded { get => _blocklistsLoaded; private set => SetProperty(ref _blocklistsLoaded, value); }
+        public bool HasFilteringRulesData
+        {
+            get => _hasFilteringRulesData;
+            private set
+            {
+                if (!SetProperty(ref _hasFilteringRulesData, value)) return;
+                OnPropertyChanged(nameof(FilteringRulesCountDisplay));
+            }
+        }
+        public bool BlocklistsLoaded
+        {
+            get => _blocklistsLoaded;
+            private set
+            {
+                if (!SetProperty(ref _blocklistsLoaded, value)) return;
+                OnPropertyChanged(nameof(EnabledBlocklistsDisplay));
+                OnPropertyChanged(nameof(TotalBlocklistsDisplay));
+            }
+        }
         public bool BlocklistsLoading { get => _blocklistsLoading; private set => SetProperty(ref _blocklistsLoading, value); }
         public string BlocklistsStatus { get => _blocklistsStatus; private set => SetProperty(ref _blocklistsStatus, value); }
         public string BlocklistSearch { get => _blocklistSearch; set { if (SetProperty(ref _blocklistSearch, value)) BlocklistsView.Refresh(); } }
         public int TotalFilteringRuleCount => FilteringRules.Count;
+        public string FilteringRulesCountDisplay => HasFilteringRulesData ? TotalFilteringRuleCount.ToString("N0") : "Unavailable";
+        public string EnabledBlocklistsDisplay => BlocklistsLoaded
+            ? Blocklists.Count(blocklist => blocklist.Enabled).ToString("N0")
+            : "Unavailable";
+        public string TotalBlocklistsDisplay => BlocklistsLoaded
+            ? Blocklists.Count.ToString("N0")
+            : "Unavailable";
         public int BlockFilteringRuleCount => FilteringRules.Count(rule => rule.Type == "Block");
         public int AllowFilteringRuleCount => FilteringRules.Count(rule => rule.Type == "Allow");
         public int CustomFilteringRuleCount => FilteringRules.Count(rule => rule.Type == "Custom");
@@ -287,6 +549,25 @@ namespace RouterPilot.ViewModels
         public bool QueryLogEnabled { get => _queryLogEnabled; set { if (SetProperty(ref _queryLogEnabled, value)) { OnPropertyChanged(nameof(QueryLogStateDisplay)); OnPropertyChanged(nameof(DnsObservabilityText)); if (!_isInitialising) _ = UpdateOptionAsync("Query logging", r => r.SetQueryLogEnabledAsync(value, _options)); } } }
 
         public string NewRuleDomain { get => _newRuleDomain; set => SetProperty(ref _newRuleDomain, value); }
+        public bool TryGetCustomRuleProposal(bool allow, out string domain, out string rule)
+        {
+            domain = string.Empty;
+            rule = string.Empty;
+            if (!TryNormalizeRuleDomain(NewRuleDomain, out domain))
+            {
+                Message = "Enter a valid domain name without a protocol or path.";
+                return false;
+            }
+
+            string proposedRule = allow ? $"@@||{domain}^" : $"||{domain}^";
+            if (FilteringRules.Any(existing => string.Equals(existing.Rule, proposedRule, StringComparison.Ordinal)))
+            {
+                Message = "That exact custom rule is already present.";
+                return false;
+            }
+            rule = proposedRule;
+            return true;
+        }
         public string NewRewriteDomain { get => _newRewriteDomain; set => SetProperty(ref _newRewriteDomain, value); }
         public string NewRewriteAnswer { get => _newRewriteAnswer; set => SetProperty(ref _newRewriteAnswer, value); }
         public CustomFilteringRule? SelectedRule { get => _selectedRule; set { if (SetProperty(ref _selectedRule, value)) NotifyCommands(); } }
@@ -300,6 +581,7 @@ namespace RouterPilot.ViewModels
         public IAsyncRelayCommand Pause1HourCommand { get; }
         public IAsyncRelayCommand Pause4HoursCommand { get; }
         public IAsyncRelayCommand PauseUntilTomorrowCommand { get; }
+        public IAsyncRelayCommand PauseSelectedCommand { get; }
         public IAsyncRelayCommand ApplyStandardProfileCommand { get; }
         public IAsyncRelayCommand ApplyFamilyProfileCommand { get; }
         public IAsyncRelayCommand ApplyPrivacyProfileCommand { get; }
@@ -320,6 +602,19 @@ namespace RouterPilot.ViewModels
             _activationCancellation?.Cancel();
             _activationCancellation?.Dispose();
             _activationCancellation = CancellationTokenSource.CreateLinkedTokenSource(_disposalCancellation.Token);
+            if (_queryLogProfileId != _activeRouter.CurrentProfileId || _queryLogContextVersion != _activeRouter.Version)
+            {
+                _queryLogProfileId = _activeRouter.CurrentProfileId;
+                _queryLogContextVersion = _activeRouter.Version;
+                _policyCache.Clear();
+                _policyChecksInFlight.Clear();
+                QueryLogEntries.Clear();
+                QueryLogClientOptions.Clear();
+                QueryLogClientOptions.Add("All clients");
+                SelectedQueryLogClient = "All clients";
+                QueryLogClientAddressFilter = string.Empty;
+                ShowQueryDetails(null);
+            }
             _timer.Start();
             await RefreshAllAsync(refreshTransport: false);
         }
@@ -399,11 +694,24 @@ namespace RouterPilot.ViewModels
             }
 
             _disposed = true;
+            ThemeService.ThemeChanged -= ThemeChanged;
             _timer.Stop();
             _activationCancellation?.Cancel();
             _scheduleService.BlockedServicesChanged -= ScheduleService_BlockedServicesChanged;
             _displayNames.Changed -= DisplayNames_Changed;
+            _adGuardAvailabilityService.PropertyChanged -= AdGuardAvailabilityService_PropertyChanged;
             _disposalCancellation.Cancel();
+        }
+
+        private void AdGuardAvailabilityService_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName is nameof(AdGuardAvailabilityService.State) or null)
+            {
+                OnPropertyChanged(nameof(AdGuardAvailabilityMessage));
+                OnPropertyChanged(nameof(AdGuardConnectionDisplay));
+                OnPropertyChanged(nameof(ProtectionHeroStatus));
+                OnPropertyChanged(nameof(ProtectionHeroDetail));
+            }
         }
 
         private async Task RefreshAllAsync(bool refreshTransport, CancellationToken cancellationToken = default)
@@ -545,7 +853,6 @@ namespace RouterPilot.ViewModels
                 AdGuardStatistics statistics = await router.GetAdGuardStatisticsAsync();
                 if (!IsCurrent()) return;
                 ApplyStatistics(statistics);
-                await RefreshQueryLogAsync(false, token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch
@@ -573,6 +880,12 @@ namespace RouterPilot.ViewModels
 
         private async Task RefreshQueryLogAsync(bool showMessage, CancellationToken? refreshToken = null)
         {
+            if (!QueryLogEnabled)
+            {
+                QueryLogStatus = "Query logging is disabled; no new query history can be loaded.";
+                return;
+            }
+
             CancellationToken token = refreshToken ?? _activationCancellation?.Token ?? _disposalCancellation.Token;
             try
             {
@@ -597,23 +910,61 @@ namespace RouterPilot.ViewModels
 
         private void ApplyQueryLog(System.Collections.Generic.IEnumerable<QueryLogEntry> entries)
         {
-            QueryLogEntries.Clear();
-            foreach (QueryLogEntry entry in entries.Take(200))
+            // AdGuard returns a bounded recent window. Merge by stable query
+            // attributes so live refreshes do not replace the table or lose
+            // the user's current selection.
+            var known = new HashSet<string>(QueryLogEntries.Select(QueryLogKey), StringComparer.Ordinal);
+            var incoming = entries.Take(200).ToList();
+            foreach (QueryLogEntry entry in incoming)
             {
                 ApplyClientDisplayName(entry);
-                QueryLogEntries.Add(entry);
+                if (!known.Add(QueryLogKey(entry))) continue;
+                QueryLogEntries.Insert(0, entry);
             }
+
+            while (QueryLogEntries.Count > 200)
+                QueryLogEntries.RemoveAt(QueryLogEntries.Count - 1);
+
+            QueryLogClientOptions.Clear();
+            QueryLogClientOptions.Add("All clients");
+            foreach (string client in QueryLogEntries.Select(GetQueryLogClientLabel)
+                         .Where(label => !string.IsNullOrWhiteSpace(label))
+                         .Distinct(StringComparer.OrdinalIgnoreCase)
+                         .OrderBy(label => label, StringComparer.OrdinalIgnoreCase))
+                QueryLogClientOptions.Add(client);
+            if (!string.IsNullOrWhiteSpace(QueryLogClientAddressFilter))
+                QueryLogClientOptions.Add("Selected device");
+            if (SelectedQueryLogClient != "Selected device" && !QueryLogClientOptions.Contains(SelectedQueryLogClient, StringComparer.OrdinalIgnoreCase))
+                SelectedQueryLogClient = "All clients";
 
             QueryLogView.Refresh();
             QueryLogStatus = QueryLogEntries.Count == 0
                 ? (QueryLogEnabled ? "No recent DNS requests were returned." : "Query logging is currently disabled.")
-                : $"Showing {QueryLogEntries.Count:N0} recent DNS requests.";
+                : $"Showing the latest {QueryLogEntries.Count:N0} DNS requests.";
         }
+
+        private static string QueryLogKey(QueryLogEntry entry) => string.Join("\u001f",
+            entry.Timestamp?.ToUniversalTime().ToString("O") ?? entry.Time,
+            entry.ClientAddress, entry.Domain, entry.QueryType, entry.Reason,
+            entry.MatchingRule, entry.FilterId);
 
         private bool FilterQueryLogEntry(object item)
         {
             if (item is not QueryLogEntry entry) return false;
-            if (ShowBlockedQueriesOnly && !entry.IsBlocked) return false;
+            if (QueryLogResultFilter == "Blocked" && !entry.IsBlocked) return false;
+            if (QueryLogResultFilter == "Allowed" && !entry.IsAllowed) return false;
+            if (QueryLogResultFilter == "Error" && !entry.IsError) return false;
+            if (QueryLogResultFilter == "Unknown" && entry.Status != "Unknown") return false;
+            if (!string.Equals(SelectedQueryLogClient, "All clients", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(GetQueryLogClientLabel(entry), SelectedQueryLogClient, StringComparison.OrdinalIgnoreCase) &&
+                !(SelectedQueryLogClient == "Selected device" && !string.IsNullOrWhiteSpace(QueryLogClientAddressFilter) &&
+                  string.Equals(ClientIdentity.NormalizeEndpoint(entry.ClientAddress), QueryLogClientAddressFilter, StringComparison.OrdinalIgnoreCase))) return false;
+
+            if (!string.IsNullOrWhiteSpace(QueryLogClientAddressFilter) &&
+                !string.Equals(ClientIdentity.NormalizeEndpoint(entry.ClientAddress), QueryLogClientAddressFilter, StringComparison.OrdinalIgnoreCase)) return false;
+
+            string domainFilter = QueryLogDomainFilter.Trim();
+            if (domainFilter.Length > 0 && !entry.Domain.Contains(domainFilter, StringComparison.OrdinalIgnoreCase)) return false;
 
             string search = QueryLogSearch.Trim();
             return search.Length == 0 ||
@@ -621,8 +972,15 @@ namespace RouterPilot.ViewModels
                    entry.Client.Contains(search, StringComparison.OrdinalIgnoreCase) ||
                    entry.ClientName.Contains(search, StringComparison.OrdinalIgnoreCase) ||
                    entry.ClientAddress.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                   entry.QueryType.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                   entry.Reason.Contains(search, StringComparison.OrdinalIgnoreCase) ||
                    entry.Status.Contains(search, StringComparison.OrdinalIgnoreCase);
         }
+
+        private static string GetQueryLogClientLabel(QueryLogEntry entry) =>
+            !string.IsNullOrWhiteSpace(entry.ClientName) ? entry.ClientName :
+            !string.IsNullOrWhiteSpace(entry.Client) ? entry.Client :
+            !string.IsNullOrWhiteSpace(entry.ClientAddress) ? entry.ClientAddress : "Unidentified client";
 
         private void DisplayNames_Changed(object? sender, EventArgs e)
         {
@@ -678,6 +1036,14 @@ namespace RouterPilot.ViewModels
         }
 
         private Task PauseAsync(TimeSpan duration) => RunStatusActionAsync($"Pausing protection for {FormatDuration(duration)}...", $"Protection paused for {FormatDuration(duration)}.", r => r.PauseProtectionAsync(duration));
+        private Task PauseSelectedAsync() => SelectedPauseDuration switch
+        {
+            "30 minutes" => PauseAsync(TimeSpan.FromMinutes(30)),
+            "1 hour" => PauseAsync(TimeSpan.FromHours(1)),
+            "4 hours" => PauseAsync(TimeSpan.FromHours(4)),
+            "Until tomorrow" => PauseUntilTomorrowAsync(),
+            _ => Task.CompletedTask
+        };
         private Task PauseUntilTomorrowAsync()
         {
             TimeSpan duration = DateTime.Today.AddDays(1) - DateTime.Now;
@@ -834,6 +1200,8 @@ namespace RouterPilot.ViewModels
         {
             if (e.PropertyName != nameof(BlockedServiceItem.IsBlocked)) return;
             OnPropertyChanged(nameof(BlockedServicesSelectionSummary));
+            OnPropertyChanged(nameof(HasPendingBlockedServiceChanges));
+            SaveBlockedServicesCommand.NotifyCanExecuteChanged();
             if (ShowBlockedOnly) BlockedServicesView.Refresh();
         }
 
@@ -842,6 +1210,8 @@ namespace RouterPilot.ViewModels
             foreach (BlockedServiceItem service in BlockedServicesView.Cast<BlockedServiceItem>())
                 service.IsBlocked = blocked;
             OnPropertyChanged(nameof(BlockedServicesSelectionSummary));
+            OnPropertyChanged(nameof(HasPendingBlockedServiceChanges));
+            SaveBlockedServicesCommand.NotifyCanExecuteChanged();
             Message = blocked ? "All visible services selected." : "All visible services cleared.";
         }
 
@@ -884,7 +1254,8 @@ namespace RouterPilot.ViewModels
                         Category = definition.Category,
                         IconSvg = definition.IconSvg,
                         GroupId = definition.GroupId,
-                        IsBlocked = config.EnabledIds.Contains(definition.Id)
+                        IsBlocked = config.EnabledIds.Contains(definition.Id),
+                        SavedIsBlocked = config.EnabledIds.Contains(definition.Id)
                     };
                     service.PropertyChanged += BlockedService_PropertyChanged;
                     BlockedServices.Add(service);
@@ -896,44 +1267,105 @@ namespace RouterPilot.ViewModels
                 // the last complete catalogue if AdGuard temporarily returns
                 // no service metadata, and only refresh its selected state.
                 foreach (BlockedServiceItem service in BlockedServices)
-                    service.IsBlocked = config.EnabledIds.Contains(service.Id);
+                {
+                    bool savedState = config.EnabledIds.Contains(service.Id);
+                    service.IsBlocked = savedState;
+                    service.SavedIsBlocked = savedState;
+                }
                 if (BlockedServices.Count > 0)
                     BlockedServicesStatus = "The service catalogue could not be refreshed. Showing the last successful list.";
             }
             BlockedServicesView.Refresh();
             OnPropertyChanged(nameof(BlockedServicesSelectionSummary));
+            OnPropertyChanged(nameof(HasPendingBlockedServiceChanges));
+            SaveBlockedServicesCommand.NotifyCanExecuteChanged();
         }
 
         private async Task AddRuleAsync(bool allow)
         {
-            string domain = NormaliseDomain(NewRuleDomain);
-            if (domain.Length == 0) { Message = "Enter a domain first."; return; }
-            string rule = allow ? $"@@||{domain}^" : $"||{domain}^";
-            var all = FilteringRules.Select(r => r.Rule).Append(rule).Distinct(StringComparer.Ordinal).ToArray();
-            await SaveRulesAsync(all, allow ? "Allow rule added." : "Block rule added.");
-            NewRuleDomain = "";
+            if (!TryGetCustomRuleProposal(allow, out _, out string rule)) return;
+            var all = FilteringRules.Select(r => r.Rule).Append(rule).ToArray();
+            if (await SaveRulesAsync(all, allow ? "Allow rule added and verified." : "Block rule added and verified."))
+                NewRuleDomain = "";
         }
 
         private async Task DeleteRuleAsync()
         {
             if (SelectedRule is null) return;
-            await SaveRulesAsync(FilteringRules.Where(r => !ReferenceEquals(r, SelectedRule)).Select(r => r.Rule).ToArray(), "Rule deleted.");
+            await SaveRulesAsync(FilteringRules.Where(r => !ReferenceEquals(r, SelectedRule)).Select(r => r.Rule).ToArray(), "Rule removal verified.");
         }
 
-        private async Task SaveRulesAsync(string[] rules, string success)
+        private async Task<bool> SaveRulesAsync(string[] rules, string success)
         {
-            if (IsBusy) return;
-            IsBusy = true; Message = "Saving custom filtering rules...";
+            if (IsBusy || !await _ruleMutationGate.WaitAsync(0)) return false;
+            IsBusy = true;
+            Message = "Checking current custom rules...";
+            bool dispatched = false;
+            string profileId = _activeRouter.CurrentProfileId;
+            long contextVersion = _activeRouter.Version;
+            bool IsCurrent() => !_disposed && profileId == _activeRouter.CurrentProfileId && contextVersion == _activeRouter.Version;
             try
             {
                 RouterManager router =
                     await _routerManagerProvider.GetRouterManagerAsync();
+                IReadOnlyList<CustomFilteringRule> before = await router.GetCustomFilteringRulesAsync();
+                if (!IsCurrent())
+                {
+                    Message = "The active router changed before the rule update. No change was sent.";
+                    return false;
+                }
+
+                string[] displayed = FilteringRules.Select(rule => rule.Rule).OrderBy(rule => rule, StringComparer.Ordinal).ToArray();
+                string[] observed = before.Select(rule => rule.Rule).OrderBy(rule => rule, StringComparer.Ordinal).ToArray();
+                if (!displayed.SequenceEqual(observed, StringComparer.Ordinal))
+                {
+                    ApplyFilteringRules(before);
+                    Message = "Custom rules changed in AdGuard Home. The latest rules were loaded; review them before trying again.";
+                    return false;
+                }
+
+                Message = "Saving custom filtering rules...";
+                dispatched = true;
                 await router.SetCustomFilteringRulesAsync(rules);
-                FilteringRules.Clear(); foreach (var rule in await router.GetCustomFilteringRulesAsync()) FilteringRules.Add(rule); HasFilteringRulesData = true;
+                IReadOnlyList<CustomFilteringRule> after = await router.GetCustomFilteringRulesAsync();
+                if (!IsCurrent())
+                {
+                    Message = "The rule update was sent, but the active router changed before verification. Its outcome is unknown; inspect AdGuard Home before retrying.";
+                    return false;
+                }
+
+                ApplyFilteringRules(after);
+                string[] verified = after.Select(rule => rule.Rule).OrderBy(rule => rule, StringComparer.Ordinal).ToArray();
+                string[] expected = rules.Distinct(StringComparer.Ordinal).OrderBy(rule => rule, StringComparer.Ordinal).ToArray();
+                if (!expected.SequenceEqual(verified, StringComparer.Ordinal))
+                {
+                    Message = "AdGuard Home returned a different custom-rule set after saving. Review the current rules before retrying.";
+                    return false;
+                }
                 Message = success;
+                return true;
             }
-            catch (Exception ex) { Message = OperationFailurePolicy.UserMessage(ex, "Filtering-rule save", "Unable to save filtering rules. Check the router connection and try again."); }
-            finally { IsBusy = false; }
+            catch (Exception ex)
+            {
+                Message = dispatched
+                    ? "The custom-rule update may have been sent, but its result could not be verified. Refresh the rules before retrying."
+                    : OperationFailurePolicy.UserMessage(ex, "Filtering-rule save", "Unable to save filtering rules. Check the router connection and try again.");
+                return false;
+            }
+            finally { IsBusy = false; _ruleMutationGate.Release(); }
+        }
+
+        private void ApplyFilteringRules(IEnumerable<CustomFilteringRule> rules)
+        {
+            FilteringRules.Clear();
+            foreach (CustomFilteringRule rule in rules) FilteringRules.Add(rule);
+            HasFilteringRulesData = true;
+            FilteringRulesView.Refresh();
+            OnPropertyChanged(nameof(TotalFilteringRuleCount));
+            OnPropertyChanged(nameof(FilteringRulesCountDisplay));
+            OnPropertyChanged(nameof(BlockFilteringRuleCount));
+            OnPropertyChanged(nameof(AllowFilteringRuleCount));
+            OnPropertyChanged(nameof(CustomFilteringRuleCount));
         }
 
         public async Task LoadBlocklistsAsync(bool force = false)
@@ -1097,6 +1529,8 @@ namespace RouterPilot.ViewModels
             foreach (AdGuardBlocklist blocklist in blocklists)
                 Blocklists.Add(blocklist);
             BlocklistsView.Refresh();
+            OnPropertyChanged(nameof(EnabledBlocklistsDisplay));
+            OnPropertyChanged(nameof(TotalBlocklistsDisplay));
         }
 
         private async Task NotifyBlocklistAsync(string title, string message, NotificationSeverity severity) =>
@@ -1138,12 +1572,21 @@ namespace RouterPilot.ViewModels
 
         private void SetProtectionStatus(RouterPilotStatus status)
         {
+            bool wasPaused = IsProtectionPaused;
             if (_protectionStatus == status)
+            {
+                if (wasPaused != IsProtectionPaused) OnPropertyChanged(nameof(IsProtectionPaused));
+                ResumeProtectionCommand.NotifyCanExecuteChanged();
                 return;
+            }
 
             _protectionStatus = status;
             StatusText = RouterPilotStatusPresentation.Text(status);
             OnPropertyChanged(nameof(StatusColour));
+            OnPropertyChanged(nameof(ProtectionHeroStatus));
+            OnPropertyChanged(nameof(ProtectionHeroDetail));
+            OnPropertyChanged(nameof(IsProtectionPaused));
+            ResumeProtectionCommand.NotifyCanExecuteChanged();
         }
 
         private void DetermineProfile()
@@ -1218,12 +1661,31 @@ namespace RouterPilot.ViewModels
 
         private void NotifyCommands()
         {
-            foreach (var command in new[] { RefreshAllCommand, EnableProtectionCommand, DisableProtectionCommand, ResumeProtectionCommand, Pause30Command, Pause1HourCommand, Pause4HoursCommand, PauseUntilTomorrowCommand, ApplyStandardProfileCommand, ApplyFamilyProfileCommand, ApplyPrivacyProfileCommand, SaveBlockedServicesCommand, RefreshQueryLogCommand, AddDenyRuleCommand, AddAllowRuleCommand, DeleteRuleCommand, AddRewriteCommand, DeleteRewriteCommand, UpdateAllBlocklistsCommand }) command.NotifyCanExecuteChanged();
+            foreach (var command in new[] { RefreshAllCommand, EnableProtectionCommand, DisableProtectionCommand, ResumeProtectionCommand, Pause30Command, Pause1HourCommand, Pause4HoursCommand, PauseUntilTomorrowCommand, PauseSelectedCommand, ApplyStandardProfileCommand, ApplyFamilyProfileCommand, ApplyPrivacyProfileCommand, SaveBlockedServicesCommand, RefreshQueryLogCommand, AddDenyRuleCommand, AddAllowRuleCommand, DeleteRuleCommand, AddRewriteCommand, DeleteRewriteCommand, UpdateAllBlocklistsCommand }) command.NotifyCanExecuteChanged();
             ToggleBlocklistCommand.NotifyCanExecuteChanged();
             SelectAllServicesCommand.NotifyCanExecuteChanged();
             ClearAllServicesCommand.NotifyCanExecuteChanged();
         }
         private static string NormaliseDomain(string value) => value.Trim().TrimEnd('.').ToLowerInvariant();
+
+        private static bool TryNormalizeRuleDomain(string value, out string domain)
+        {
+            domain = string.Empty;
+            string input = value.Trim().TrimEnd('.');
+            if (input.Length is 0 or > 253 || input.Contains('/') || input.Contains(':') || input.Any(char.IsWhiteSpace))
+                return false;
+
+            try { domain = new IdnMapping().GetAscii(input).ToLowerInvariant(); }
+            catch (ArgumentException) { return false; }
+            if (IPAddress.TryParse(domain, out _) || domain.Length > 253) return false;
+
+            foreach (string label in domain.Split('.'))
+            {
+                if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-') return false;
+                if (label.Any(character => !(character is >= 'a' and <= 'z' or >= '0' and <= '9' or '-'))) return false;
+            }
+            return true;
+        }
         private static string FormatRemaining(TimeSpan d) => d.TotalDays >= 1 ? $"{(int)d.TotalDays}d {d.Hours}h {d.Minutes}m" : d.TotalHours >= 1 ? $"{(int)d.TotalHours}h {d.Minutes}m" : $"{Math.Max(1, d.Minutes)}m";
         private static string FormatDuration(TimeSpan d) => d.TotalHours >= 1 ? (d.TotalHours == 1 ? "1 hour" : $"{d.TotalHours:0.#} hours") : $"{d.TotalMinutes:0} minutes";
         private static string FormatHours(double hours) => hours <= 0 ? "Not reported" :

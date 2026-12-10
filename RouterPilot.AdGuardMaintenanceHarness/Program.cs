@@ -15,6 +15,7 @@ static class Program
 {
     static async Task<int> Main(string[] args)
     {
+        await VerifyAdGuardAuthenticationRecoveryStateAsync();
         if (args.Contains("--live-pty-input", StringComparer.Ordinal))
             return await RunLivePtyInputAsync();
         if (args.Contains("--live-tailscale-version", StringComparer.Ordinal))
@@ -30,10 +31,16 @@ static class Program
         Assert(AdGuardHomeMaintenanceService.Compare("v0.107.79", "0.107.79", out int equal) && equal == 0, "equal stable comparison");
         Assert(AdGuardHomeMaintenanceService.Compare("v0.107.80", "v0.107.79", out int newer) && newer > 0, "newer stable comparison");
         Assert(AdGuardHomeMaintenanceService.Compare("AdGuard Home, version v0.107.75", "v0.107.79", out int binaryOutput) && binaryOutput < 0, "installed binary version parsing");
+        Assert(AdGuardHomeMaintenanceService.TryParseVersion("AdGuard Home, version v1.1.0-b.1", out AdGuardHomeVersion? beta) && beta!.ToString() == "v1.1.0-b.1", "beta binary version is preserved");
+        Assert(AdGuardHomeMaintenanceService.Compare("v1.0.0-b.2", "v1.0.0-b.10", out int betaOrder) && betaOrder < 0, "beta numeric identifiers compare semantically");
+        Assert(AdGuardHomeMaintenanceService.Compare("v1.0.0-b.2", "v1.0.0", out int prereleaseBeforeStable) && prereleaseBeforeStable < 0, "prerelease precedes matching stable");
+        Assert(AdGuardHomeMaintenanceService.Compare("v1.1.0-b.1", "v1.0.0", out int newerBeta) && newerBeta > 0, "higher beta core version exceeds older stable");
+        Assert(AdGuardHomeMaintenanceService.Compare("v0.107.80", "v0.107.80", out int establishedStable) && establishedStable == 0, "stable version remains supported");
         Assert(!AdGuardHomeMaintenanceService.Compare("unknown", "v0.107.79", out _), "malformed installed version");
         Assert(!AdGuardHomeMaintenanceService.Compare("v0.107.79", "preview", out _), "malformed latest version");
         using JsonDocument releases = JsonDocument.Parse("[{\"tag_name\":\"v0.108.0-b.1\",\"draft\":false,\"prerelease\":true},{\"tag_name\":\"v0.107.80\",\"draft\":true,\"prerelease\":false},{\"tag_name\":\"v0.107.79\",\"draft\":false,\"prerelease\":false}]");
         Assert(AdGuardHomeMaintenanceService.SelectLatestStableVersion(releases.RootElement) == "v0.107.79", "draft and prerelease ignored");
+        Assert(AdGuardHomeMaintenanceService.SelectLatestVersion(releases.RootElement, AdGuardHomeReleaseChannel.Beta) == "v0.108.0-b.1", "beta feed selects official prerelease");
         using JsonDocument malformed = JsonDocument.Parse("{}");
         Assert(AdGuardHomeMaintenanceService.SelectLatestStableVersion(malformed.RootElement) is null, "malformed release response");
         foreach (AdGuardHomeUpdateStatus status in Enum.GetValues<AdGuardHomeUpdateStatus>())
@@ -54,7 +61,7 @@ static class Program
         Assert(AdGuardHomeUpdaterCommand.CanOpenTerminal(true, true), "high-risk acknowledgement accepted");
         Assert(TailscaleMaintenanceService.Compare("v1.82.0", "v1.84.1", out int tailscaleOlder) && tailscaleOlder < 0, "tailscale older stable comparison");
         Assert(TailscaleMaintenanceService.Compare("1.84.1", "v1.84.1", out int tailscaleEqual) && tailscaleEqual == 0, "tailscale equal stable comparison");
-        Assert(TailscaleMaintenanceService.Compare("1.102.3-tiny.by.admon.1389", "v1.102.3", out int tinyEqual) && tinyEqual == 0, "community tiny version compares by its official base");
+        Assert(TailscaleMaintenanceService.Compare("1.102.3-tiny.by.admon.1389", "v1.102.3", out int tinyAgainstOfficial) && tinyAgainstOfficial > 0, "community build identifier remains meaningful against the official base version");
         Assert(TailscaleMaintenanceService.Compare("1.100.3-tiny.by.admon.1200", "v1.102.3", out int tinyOlder) && tinyOlder < 0, "older community tiny version");
         Assert(TailscaleMaintenanceService.Compare("1.104.0-tiny.by.admon.1400", "v1.102.3", out int tinyNewer) && tinyNewer > 0, "newer community tiny version");
         Assert(!TailscaleMaintenanceService.Compare(null, "v1.102.3", out _), "unavailable Tailscale version remains unavailable");
@@ -142,13 +149,40 @@ static class Program
         Assert(directSections.Contains("AdGuardHomeSection", StringComparer.Ordinal), "adguard hosted directly");
         Assert(directSections.Contains("TailscaleSection", StringComparer.Ordinal), "tailscale hosted directly");
         string maintenanceXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "MaintenanceView.xaml"));
-        Assert(maintenanceXaml.Contains("Official AdGuard Home releases determine update availability", StringComparison.Ordinal) && maintenanceXaml.Contains("Official Tailscale releases determine update awareness", StringComparison.Ordinal) && maintenanceXaml.Contains("<Hyperlink NavigateUri=\"https://admon.me\" Click=\"OpenCommunityToolProject_Click\"", StringComparison.Ordinal), "component explanations credit Admon inline");
+        Assert(maintenanceXaml.Contains("Official AdGuard Home releases determine update availability", StringComparison.Ordinal) && maintenanceXaml.Contains("checks the Admon community build and official Tailscale releases independently", StringComparison.Ordinal) && maintenanceXaml.Contains("<Hyperlink NavigateUri=\"https://admon.me\" Click=\"OpenCommunityToolProject_Click\"", StringComparison.Ordinal), "component explanations credit Admon inline and in Tailscale version help");
         Assert(!maintenanceXaml.Contains("Community project by Admon", StringComparison.Ordinal) && !maintenanceXaml.Contains("Text=\"COMMUNITY PROJECT\"", StringComparison.Ordinal), "standalone component credit cards removed");
-        Assert(maintenanceXaml.Split("https://admon.me", StringSplitOptions.None).Length - 1 == 2, "dedicated component credits target Admon");
+        Assert(maintenanceXaml.Split("https://admon.me", StringSplitOptions.None).Length - 1 == 1, "the inline AdGuard component credit targets Admon");
         Assert(!maintenanceXaml.Contains("github.com/admonstrator/glinet-adguard-updater", StringComparison.Ordinal) && !maintenanceXaml.Contains("github.com/admonstrator/glinet-tailscale-updater", StringComparison.Ordinal), "component credit areas no longer use repository links");
         string aboutXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "AboutView.xaml"));
         string readme = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "README.md"));
         Assert(aboutXaml.Contains("https://admon.me", StringComparison.Ordinal) && aboutXaml.Contains(">Admon<", StringComparison.Ordinal) && aboutXaml.Contains("AdGuard Home updater and Tailscale updater are MIT licensed", StringComparison.Ordinal), "About displays Admon credit and both updater licences");
+        string aboutCode = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "AboutView.xaml.cs"));
+        Assert(aboutXaml.Contains("Make home-network management understandable.", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Text=\"About\"", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Text=\"GNU GPL-3.0-only\"", StringComparison.Ordinal) &&
+               aboutCode.Contains("AssemblyInformationalVersionAttribute", StringComparison.Ordinal),
+            "About uses the mission, repository licence and authoritative application version");
+        Assert(aboutXaml.Contains("Support RouterPilot", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Entirely optional. Always appreciated.", StringComparison.Ordinal) &&
+               aboutXaml.Contains("About.CoffeeButton", StringComparison.Ordinal) &&
+               aboutCode.Contains("https://buymeacoffee.com/tcdemo777", StringComparison.Ordinal),
+            "About offers the verified optional Buy Me a Coffee support link");
+        Assert(aboutXaml.Contains("@gfondeur", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Thank you for your project contribution and for supporting RouterPilot.", StringComparison.Ordinal) &&
+               aboutXaml.Contains("NavigateUri=\"https://forum.gl-inet.com/u/gfondeur\" RequestNavigate=\"GitHubLink_RequestNavigate\">@gfondeur", StringComparison.Ordinal) &&
+               aboutXaml.Contains("@pokeefe0001", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Thank you for your valuable feedback, testing and for supporting RouterPilot.", StringComparison.Ordinal) &&
+               aboutXaml.Contains("NavigateUri=\"https://forum.gl-inet.com/u/pokeefe0001\" RequestNavigate=\"GitHubLink_RequestNavigate\">@pokeefe0001", StringComparison.Ordinal) &&
+               aboutXaml.Contains("And thank you to the wider GL.iNet community for its feedback, suggestions and support.", StringComparison.Ordinal) &&
+               aboutXaml.Contains("https://forum.gl-inet.com/t/routerpilot-2-0-windows-desktop-companion-for-gl-inet-flint-2-gl-mt6000/70869", StringComparison.Ordinal) &&
+               !aboutXaml.Contains("<TabItem Header=\"Supporters\">", StringComparison.Ordinal),
+            "About acknowledges both supporters and the wider community");
+        Assert(aboutXaml.Contains("https://github.com/TCDemo777/RouterPilot\"", StringComparison.Ordinal) &&
+               aboutXaml.Contains("https://github.com/TCDemo777/RouterPilot/issues/new", StringComparison.Ordinal) &&
+               aboutXaml.Contains("https://github.com/TCDemo777/RouterPilot/releases", StringComparison.Ordinal) &&
+               aboutXaml.Contains("BuildDateTextBlock", StringComparison.Ordinal) &&
+               aboutXaml.Contains("OpenThirdPartyNotices_Click", StringComparison.Ordinal),
+            "About retains verified project resources, build information and third-party notices");
         Assert(readme.Contains("[Admon](https://admon.me)", StringComparison.Ordinal) && readme.Contains("Both updater projects are MIT licensed", StringComparison.Ordinal), "README displays Admon credit and both updater licences");
         string tailscaleUpdateDialogXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "TailscaleUpdateDialog.xaml"));
         string adGuardUpdateDialogXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "AdGuardHomeUpdateDialog.xaml"));
@@ -165,10 +199,77 @@ static class Program
         Console.WriteLine("AdGuard Home maintenance harness: PASS");
         return 0;
     }
+
+    static async Task VerifyAdGuardAuthenticationRecoveryStateAsync()
+    {
+        var token = new AdGuardTokenState();
+        token.Set("session-a");
+        Assert(token.TryInvalidate("session-a"), "rejected cached token invalidated");
+        Assert(token.Current is null, "invalidated token cleared");
+        token.Set("session-b");
+        Assert(!token.TryInvalidate("session-a"), "late rejection cannot invalidate newer token");
+        Assert(token.Current == "session-b", "new token survives a late rejection");
+        Assert(AdGuardConnectionRecoveryPolicy.ShouldRetry(AdGuardAvailabilityState.Unavailable), "temporary unavailability is retried");
+        Assert(!AdGuardConnectionRecoveryPolicy.ShouldRetry(AdGuardAvailabilityState.AuthenticationFailed), "authentication failure is not automatically retried");
+        Assert(AdGuardConnectionRecoveryPolicy.Delays.Count is >= 5 and <= 8, "recovery retry count is bounded");
+        int attempts = 0;
+        int waits = 0;
+        bool recovered = await AdGuardConnectionRecoveryPolicy.RunAsync((attempt, _) =>
+        {
+            attempts++;
+            return Task.FromResult(attempt == 3
+                ? AdGuardConnectionRecoveryPolicy.AttemptResult.Recovered
+                : AdGuardConnectionRecoveryPolicy.AttemptResult.Retry);
+        }, CancellationToken.None, (_, _) =>
+        {
+            waits++;
+            return Task.CompletedTask;
+        });
+        Assert(recovered && attempts == 3 && waits == 3, "late dependency or temporary outage recovers without Settings");
+
+        for (int startup = 0; startup < 10; startup++)
+        {
+            int unavailableAttempts = startup % 4;
+            int startupAttempts = 0;
+            bool startupRecovered = await AdGuardConnectionRecoveryPolicy.RunAsync((_, _) =>
+            {
+                int current = startupAttempts++;
+                return Task.FromResult(current < unavailableAttempts
+                    ? AdGuardConnectionRecoveryPolicy.AttemptResult.Retry
+                    : AdGuardConnectionRecoveryPolicy.AttemptResult.Recovered);
+            }, CancellationToken.None, (_, _) => Task.CompletedTask);
+            Assert(startupRecovered && startupAttempts == unavailableAttempts + 1,
+                $"deterministic cold-start recovery scenario {startup + 1}");
+        }
+
+        attempts = 0;
+        recovered = await AdGuardConnectionRecoveryPolicy.RunAsync((_, _) =>
+        {
+            attempts++;
+            return Task.FromResult(AdGuardConnectionRecoveryPolicy.AttemptResult.Stop);
+        }, CancellationToken.None, (_, _) => Task.CompletedTask);
+        Assert(!recovered && attempts == 1, "persistent authentication failure stops without credential storm");
+
+        using CancellationTokenSource shutdown = new();
+        shutdown.Cancel();
+        await AssertThrowsAsync<OperationCanceledException>(async () =>
+            await AdGuardConnectionRecoveryPolicy.RunAsync((_, _) =>
+                    Task.FromResult(AdGuardConnectionRecoveryPolicy.AttemptResult.Retry),
+                shutdown.Token,
+                (_, _) => Task.CompletedTask), "shutdown cancels recovery before another attempt");
+        Console.WriteLine("AdGuard startup authentication recovery fixtures: PASS");
+    }
     static void Assert(bool condition, string name) { if (!condition) throw new InvalidOperationException($"Failed: {name}"); }
     static void AssertThrows<TException>(Action action, string name) where TException : Exception
     {
         try { action(); }
+        catch (TException) { return; }
+        throw new InvalidOperationException($"Failed: {name}");
+    }
+
+    static async Task AssertThrowsAsync<TException>(Func<Task> action, string name) where TException : Exception
+    {
+        try { await action(); }
         catch (TException) { return; }
         throw new InvalidOperationException($"Failed: {name}");
     }
@@ -335,7 +436,7 @@ static class Program
                 "Maintenance probe router",
                 session,
                 new MaintenanceExternalLauncher(),
-                () => Task.CompletedTask);
+                _ => Task.CompletedTask);
             console.Closed += (_, _) =>
             {
                 DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(250) };

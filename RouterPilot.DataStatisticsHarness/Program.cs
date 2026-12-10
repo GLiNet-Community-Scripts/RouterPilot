@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using RouterPilot.Models;
 using RouterPilot.Services;
 using RouterPilot.ViewModels;
@@ -161,3 +165,498 @@ traffic.Reset();
 Require(traffic.SampleCount == 0 && traffic.History.Count == 0 && traffic.Add(new NetworkTrafficObservation(1, 1, t0, "wan")) is null,
     "Traffic reset must be local and restore the baseline.");
 Console.WriteLine("Traffic session fixtures passed.");
+
+await RunReadSeamFixturesAsync();
+RunViewModelPresentationFixtures();
+
+static async Task RunReadSeamFixturesAsync()
+{
+    var activeReader = new FakeDataStatisticsReader
+    {
+        Traffic = _ => Task.FromResult(new NetworkTrafficSnapshot
+        {
+            InterfaceName = "wan",
+            ReceivedBytes = 100,
+            TransmittedBytes = 50,
+            IsValid = true
+        }),
+        Status = _ => Task.FromResult(new DataStatisticsStatus
+        {
+            FlowStatisticsEnabled = true,
+            DpiStatus = "1"
+        }),
+        TopApps = _ => Task.FromResult(new DataStatisticsSnapshot
+        {
+            PeriodSeconds = 3600,
+            TopApps = [new ApplicationTrafficStat { ApplicationName = "http" }]
+        })
+    };
+    DataStatisticsReadResult active = await CreateService(activeReader).ReadAsync();
+    Require(active.Availability == DataStatisticsAvailability.Available &&
+        active.Status?.IsDpiActive == true && active.Snapshot?.TopApps.Count == 1 &&
+        active.TrafficSnapshot?.IsValid == true,
+        "fake reader drives the real service's available classification without altering compatibility data");
+    RequireFact(active, DataStatisticsCapabilitySupport.Supported,
+        DataStatisticsOperatingState.EnabledAndDpiActive, DataStatisticsReadAvailability.Available,
+        "router-a", 1, "active read exposes the supported, active, data-available fact with its captured context");
+    Require(activeReader.Calls.SequenceEqual(["Open", "Traffic", "Status", "TopApps"]),
+        "active normal refresh acquires one read session and performs the existing three reads in order");
+
+    var disabledReader = new FakeDataStatisticsReader
+    {
+        Status = _ => Task.FromResult(new DataStatisticsStatus { FlowStatisticsEnabled = false })
+    };
+    DataStatisticsReadResult disabled = await CreateService(disabledReader).ReadAsync();
+    Require(disabled.Availability == DataStatisticsAvailability.Disabled && !disabledReader.Calls.Contains("TopApps"),
+        "disabled status remains distinct and skips the top-app read through the read seam");
+    RequireFact(disabled, DataStatisticsCapabilitySupport.Supported,
+        DataStatisticsOperatingState.Disabled, DataStatisticsReadAvailability.NotReadBecauseDisabled,
+        "router-a", 1, "disabled remains supported and explains why top-app data was not read");
+
+    var dpiInactiveReader = new FakeDataStatisticsReader
+    {
+        Status = _ => Task.FromResult(new DataStatisticsStatus { FlowStatisticsEnabled = true, DpiStatus = "0" })
+    };
+    DataStatisticsReadResult dpiInactive = await CreateService(dpiInactiveReader).ReadAsync();
+    Require(dpiInactive.Availability == DataStatisticsAvailability.DpiInactive && !dpiInactiveReader.Calls.Contains("TopApps"),
+        "inactive DPI remains distinct and skips the top-app read through the read seam");
+    RequireFact(dpiInactive, DataStatisticsCapabilitySupport.Supported,
+        DataStatisticsOperatingState.DpiInactive, DataStatisticsReadAvailability.NotReadBecauseDpiInactive,
+        "router-a", 1, "inactive DPI remains supported and explains why top-app data was not read");
+
+    var unsupportedStatusReader = new FakeDataStatisticsReader
+    {
+        Status = _ => Task.FromResult(new DataStatisticsStatus())
+    };
+    DataStatisticsReadResult unsupportedStatus = await CreateService(unsupportedStatusReader).ReadAsync();
+    Require(unsupportedStatus.Availability == DataStatisticsAvailability.Unsupported &&
+        unsupportedStatus.Status is { HasFlowStatisticsState: false } &&
+        !unsupportedStatusReader.Calls.Contains("TopApps"),
+        "missing flow-statistics status remains the existing unsupported status-path classification");
+    RequireFact(unsupportedStatus, DataStatisticsCapabilitySupport.Unsupported,
+        DataStatisticsOperatingState.Unknown, DataStatisticsReadAvailability.Unknown,
+        "router-a", 1, "missing flow-statistics state establishes unsupported without inventing an operating state");
+
+    var optionalTrafficFailureReader = new FakeDataStatisticsReader
+    {
+        Traffic = _ => Task.FromException<NetworkTrafficSnapshot>(new InvalidOperationException("optional traffic unavailable")),
+        Status = _ => Task.FromResult(new DataStatisticsStatus { FlowStatisticsEnabled = true, DpiStatus = "1" }),
+        TopApps = _ => Task.FromResult(new DataStatisticsSnapshot())
+    };
+    DataStatisticsReadResult optionalTrafficFailure = await CreateService(optionalTrafficFailureReader).ReadAsync();
+    Require(optionalTrafficFailure.Availability == DataStatisticsAvailability.Available &&
+        optionalTrafficFailure.TrafficSnapshot is null &&
+        optionalTrafficFailureReader.Calls.SequenceEqual(["Open", "Traffic", "Status", "TopApps"]),
+        "optional traffic failure does not prevent the existing status and top-app read path");
+
+    var unsupportedReader = new FakeDataStatisticsReader
+    {
+        Status = _ => Task.FromException<DataStatisticsStatus>(new DataStatisticsRpcException(-32601))
+    };
+    DataStatisticsReadResult unsupportedRpc = await CreateService(unsupportedReader).ReadAsync();
+    Require(unsupportedRpc.Availability == DataStatisticsAvailability.Unsupported,
+        "the fake reader can drive the existing method-or-service-unavailable classification");
+    RequireFact(unsupportedRpc, DataStatisticsCapabilitySupport.Unsupported,
+        DataStatisticsOperatingState.Unknown, DataStatisticsReadAvailability.Unknown,
+        "router-a", 1, "method-or-service unavailable establishes unsupported");
+
+    var temporaryFailureReader = new FakeDataStatisticsReader
+    {
+        Status = _ => Task.FromException<DataStatisticsStatus>(new DataStatisticsRpcException(-1))
+    };
+    DataStatisticsReadResult temporaryFailure = await CreateService(temporaryFailureReader).ReadAsync();
+    Require(temporaryFailure.Availability == DataStatisticsAvailability.TemporarilyUnavailable,
+        "the fake reader can drive the existing transient Data Statistics RPC classification");
+    RequireFact(temporaryFailure, DataStatisticsCapabilitySupport.Unknown,
+        DataStatisticsOperatingState.Unknown, DataStatisticsReadAvailability.TemporarilyUnavailable,
+        "router-a", 1, "a transient failure remains unknown rather than claiming unsupported");
+
+    var delayedStatus = new TaskCompletionSource<DataStatisticsStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var delayedReader = new FakeDataStatisticsReader
+    {
+        Status = _ => delayedStatus.Task,
+        TopApps = _ => Task.FromResult(new DataStatisticsSnapshot())
+    };
+    var delayedContext = new HarnessActiveRouterContext("router-a", version: 1);
+    Task<DataStatisticsReadResult> delayedRead = CreateService(delayedReader, context: delayedContext).ReadAsync();
+    await Task.Yield();
+    Require(delayedReader.Calls.SequenceEqual(["Open", "Traffic", "Status"]),
+        "fake reader can hold a normal service read at the status operation");
+    delayedContext.Switch("router-b");
+    delayedStatus.SetResult(new DataStatisticsStatus { FlowStatisticsEnabled = true, DpiStatus = "1" });
+    DataStatisticsReadResult delayedResult = await delayedRead;
+    Require(delayedResult.Availability == DataStatisticsAvailability.Available,
+        "a held fake read can complete through the real service classification path");
+    RequireFact(delayedResult, DataStatisticsCapabilitySupport.Supported,
+        DataStatisticsOperatingState.EnabledAndDpiActive, DataStatisticsReadAvailability.Available,
+        "router-a", 1, "a delayed read remains stamped with its router-A context after that context switches");
+
+    string[] seamMethods = typeof(IDataStatisticsReadSession).GetMethods()
+        .Select(method => method.Name)
+        .OrderBy(name => name, StringComparer.Ordinal)
+        .ToArray();
+    Require(seamMethods.SequenceEqual([
+            nameof(IDataStatisticsReadSession.GetDataStatisticsStatusAsync),
+            nameof(IDataStatisticsReadSession.GetNetworkTrafficSnapshotAsync),
+            nameof(IDataStatisticsReadSession.GetTopAppFlowStatisticsAsync)]),
+        "the Data Statistics read seam exposes exactly the normal refresh reads and no mutation operation");
+
+    string adapterSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "RouterManagerDataStatisticsReader.cs"));
+    Require(adapterSource.Contains("GetRouterManagerAsync", StringComparison.Ordinal) &&
+        adapterSource.Contains("routerManager.GetNetworkTrafficSnapshotAsync", StringComparison.Ordinal) &&
+        adapterSource.Contains("routerManager.GetDataStatisticsStatusAsync", StringComparison.Ordinal) &&
+        adapterSource.Contains("routerManager.GetTopAppFlowStatisticsAsync", StringComparison.Ordinal) &&
+        !adapterSource.Contains("SetApplicationContentProtectionAsync", StringComparison.Ordinal),
+        "production adapter delegates only the established RouterManager normal-refresh reads without mutation translation");
+
+    string viewModelSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "ViewModels", "DataStatisticsViewModel.cs"));
+    Require(viewModelSource.Contains("CapabilityFact", StringComparison.Ordinal) &&
+        viewModelSource.Contains("DataStatisticsReadAvailability", StringComparison.Ordinal) &&
+        !viewModelSource.Contains("DataStatisticsAvailability", StringComparison.Ordinal),
+        "Data Statistics ViewModel consumes the service-produced typed fact without retaining legacy availability interpretation");
+
+    string analyticsView = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "AnalyticsView.xaml"));
+    string analyticsCodeBehind = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "AnalyticsView.xaml.cs"));
+    Require(analyticsView.Contains("<TabItem Header=\"Data Statistics\" />", StringComparison.Ordinal) &&
+        analyticsView.Contains("Text=\"{Binding StatusTitle}\"", StringComparison.Ordinal) &&
+        analyticsView.Contains("Text=\"{Binding StatusDetail}\"", StringComparison.Ordinal) &&
+        analyticsCodeBehind.Contains("AnalyticsTabs.SelectedIndex == 1", StringComparison.Ordinal) &&
+        analyticsCodeBehind.Contains("await _dataStatistics.EnsureLoadedAsync()", StringComparison.Ordinal),
+        "Analytics presents Data Statistics in its dedicated tab and activates its idempotent lazy load");
+    Require(!analyticsView.Contains("OpenDnsActivity_Click", StringComparison.Ordinal) &&
+        !analyticsView.Contains("OpenDataStatistics_Click", StringComparison.Ordinal),
+        "Analytics does not retain obsolete duplicate activity or statistics shortcut handlers");
+
+    Console.WriteLine("Data Statistics read seam fixtures passed.");
+}
+
+static void RunViewModelPresentationFixtures()
+{
+    RunOnSta(() =>
+    {
+        AssertViewModelPresentation(
+            "available",
+            new FakeDataStatisticsReader
+            {
+                Traffic = _ => Task.FromResult(ValidTraffic()),
+                Status = _ => Task.FromResult(ActiveStatus()),
+                TopApps = _ => Task.FromResult(new DataStatisticsSnapshot
+                {
+                    PeriodSeconds = 3600,
+                    TopApps = [new ApplicationTrafficStat { ApplicationName = "http", Label = "HTTP/S", TotalBytes = 10 }]
+                })
+            },
+            RouterPilotStatus.Active,
+            "Data Statistics active",
+            "Application traffic classified by the router's DPI engine.",
+            "Past Hour",
+            expectedTopApps: 1);
+
+        DataStatisticsStatus acceptedStatus = ActiveStatus();
+        var acceptedSnapshot = new DataStatisticsSnapshot
+        {
+            PeriodSeconds = 3600,
+            TopApps = [new ApplicationTrafficStat { ApplicationName = "accepted-a" }]
+        };
+        var acceptedReader = new FakeDataStatisticsReader
+        {
+            Status = _ => Task.FromResult(acceptedStatus),
+            TopApps = _ => Task.FromResult(acceptedSnapshot)
+        };
+        var acceptedContext = new HarnessActiveRouterContext("router-a", version: 1);
+        var acceptedProvider = new ThrowingRouterManagerProvider();
+        using (var acceptedViewModel = CreateViewModelWithProvider(acceptedReader, acceptedContext, acceptedProvider))
+        {
+            Require(acceptedViewModel.CurrentCapabilityFact is null,
+                "Data Statistics exposes no capability fact before the first accepted load");
+            acceptedViewModel.RefreshCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+            DataStatisticsCapabilityReadFact? acceptedFact = acceptedViewModel.CurrentCapabilityFact;
+            Require(acceptedFact is not null &&
+                ReferenceEquals(acceptedFact.Status, acceptedStatus) &&
+                ReferenceEquals(acceptedFact.Snapshot, acceptedSnapshot) &&
+                acceptedFact.Context.RouterProfileId == "router-a" && acceptedFact.Context.Version == 1 &&
+                acceptedViewModel.HasLoaded && acceptedProvider.GetManagerCalls == 1,
+                "accepted router-A refresh exposes the exact service-produced fact payload and router-A stamp without changing Analytics follow-up behavior");
+            acceptedViewModel.ResetForRouterSession();
+            Require(acceptedViewModel.CurrentCapabilityFact is null && !acceptedViewModel.HasLoaded &&
+                acceptedViewModel.Status == RouterPilotStatus.Pending &&
+                acceptedViewModel.StatusTitle == "Data Statistics" &&
+                acceptedViewModel.StatusDetail == "Loading statistics for the selected router.",
+                "router-session reset clears the accepted capability fact with the existing reset presentation");
+        }
+
+        AssertViewModelPresentation(
+            "disabled",
+            new FakeDataStatisticsReader { Status = _ => Task.FromResult(new DataStatisticsStatus { FlowStatisticsEnabled = false }) },
+            RouterPilotStatus.Disabled,
+            "Data Statistics is disabled",
+            "Data Statistics is disabled on the router.",
+            "Current period unavailable",
+            expectedTopApps: 0);
+
+        AssertViewModelPresentation(
+            "DPI inactive",
+            new FakeDataStatisticsReader { Status = _ => Task.FromResult(new DataStatisticsStatus { FlowStatisticsEnabled = true, DpiStatus = "0" }) },
+            RouterPilotStatus.Pending,
+            "Data Statistics is unavailable",
+            "The router's DPI engine is not currently active.",
+            "Current period unavailable",
+            expectedTopApps: 0);
+
+        AssertViewModelPresentation(
+            "unsupported",
+            new FakeDataStatisticsReader { Status = _ => Task.FromResult(new DataStatisticsStatus()) },
+            RouterPilotStatus.Disabled,
+            "Data Statistics is not available",
+            "This router does not expose the required Data Statistics read interface.",
+            "Current period unavailable",
+            expectedTopApps: 0);
+
+        AssertViewModelPresentation(
+            "temporarily unavailable",
+            new FakeDataStatisticsReader
+            {
+                Status = _ => Task.FromException<DataStatisticsStatus>(new DataStatisticsRpcException(-1))
+            },
+            RouterPilotStatus.Error,
+            "Data Statistics temporarily unavailable",
+            "RouterPilot could not read Data Statistics. Try Refresh again.",
+            "Current period unavailable",
+            expectedTopApps: 0);
+
+        var fullAndDetailReader = new FakeDataStatisticsReader
+        {
+            Status = _ => Task.FromResult(ActiveStatus()),
+            TopApps = _ => Task.FromResult(new DataStatisticsSnapshot { PeriodSeconds = 3600 })
+        };
+        var fullAndDetailProvider = new ThrowingRouterManagerProvider();
+        using (var fullAndDetailViewModel = CreateViewModelWithProvider(fullAndDetailReader,
+                   new HarnessActiveRouterContext("router-a", version: 1), fullAndDetailProvider))
+        {
+            fullAndDetailViewModel.SelectedDetail = new ApplicationTrafficDetail
+            {
+                ApplicationId = "app-id",
+                ApplicationName = "app-name"
+            };
+            fullAndDetailViewModel.RefreshCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+            Require(fullAndDetailProvider.GetManagerCalls == 2,
+                "an available typed fact retains the existing full-table and selected-detail follow-up reads");
+        }
+
+        var context = new HarnessActiveRouterContext("router-a", version: 1);
+        var delayedStatus = new TaskCompletionSource<DataStatisticsStatus>();
+        var delayedReader = new FakeDataStatisticsReader
+        {
+            Traffic = _ => Task.FromResult(ValidTraffic()),
+            Status = _ => delayedStatus.Task,
+            TopApps = _ => Task.FromResult(new DataStatisticsSnapshot
+            {
+                PeriodSeconds = 3600,
+                TopApps = [new ApplicationTrafficStat { ApplicationName = "router-a-app" }]
+            })
+        };
+        var staleFollowUpProvider = new ThrowingRouterManagerProvider();
+        using var viewModel = CreateViewModelWithProvider(delayedReader, context, staleFollowUpProvider);
+        Task staleRefresh = viewModel.RefreshCommand.ExecuteAsync(null);
+        Require(delayedReader.Calls.SequenceEqual(["Open", "Traffic", "Status"]),
+            "router-A refresh is held before any accepted-result follow-up work");
+
+        context.Switch("router-b");
+        viewModel.ResetForRouterSession();
+        Require(viewModel.CurrentCapabilityFact is null && !viewModel.HasLoaded && viewModel.Status == RouterPilotStatus.Pending &&
+            viewModel.TopApps.Count == 0 && viewModel.AllApplications.Count == 0 &&
+            viewModel.TrafficHistory.Count == 0,
+            "router-session reset clears the existing Data Statistics presentation before a stale completion");
+
+        delayedStatus.SetResult(ActiveStatus());
+        staleRefresh.GetAwaiter().GetResult();
+        Require(viewModel.CurrentCapabilityFact is null && !viewModel.HasLoaded && viewModel.Status == RouterPilotStatus.Pending &&
+            viewModel.StatusTitle == "Data Statistics" &&
+            viewModel.StatusDetail == "Loading statistics for the selected router." &&
+            viewModel.TopApps.Count == 0 && viewModel.AllApplications.Count == 0 &&
+            viewModel.TrafficHistory.Count == 0 && staleFollowUpProvider.GetManagerCalls == 0,
+            "delayed router-A completion may finish its in-flight read but cannot overwrite reset router-B presentation, loaded state, traffic, collections, or trigger ViewModel follow-up reads");
+
+        delayedReader.Calls.Clear();
+        delayedReader.Status = _ => Task.FromResult(ActiveStatus());
+        delayedReader.TopApps = _ => Task.FromResult(new DataStatisticsSnapshot
+        {
+            PeriodSeconds = 3600,
+            TopApps = [new ApplicationTrafficStat { ApplicationName = "router-b-app", Label = "Router B", TotalBytes = 20 }]
+        });
+        viewModel.RefreshCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(viewModel.CurrentCapabilityFact is { Context: { RouterProfileId: "router-b", Version: 2 } } &&
+            viewModel.HasLoaded && viewModel.Status == RouterPilotStatus.Active &&
+            viewModel.TopApps.Count == 1 && viewModel.TopApps[0].ApplicationName == "router-b-app" &&
+            delayedReader.Calls.SequenceEqual(["Open", "Traffic", "Status", "TopApps"]),
+            "successful current router-B refresh is accepted and published normally after stale router-A rejection");
+    });
+
+    Console.WriteLine("Data Statistics ViewModel presentation and router-context fixtures passed.");
+}
+
+static void AssertViewModelPresentation(
+    string scenario,
+    FakeDataStatisticsReader reader,
+    RouterPilotStatus expectedStatus,
+    string expectedTitle,
+    string expectedDetail,
+    string expectedPeriod,
+    int expectedTopApps)
+{
+    var provider = new ThrowingRouterManagerProvider();
+    using var viewModel = CreateViewModelWithProvider(reader, new HarnessActiveRouterContext("router-a", version: 1), provider);
+    viewModel.RefreshCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+    Require(viewModel.HasLoaded && !viewModel.IsLoading &&
+        viewModel.Status == expectedStatus &&
+        viewModel.StatusTitle == expectedTitle &&
+        viewModel.StatusDetail == expectedDetail &&
+        viewModel.CurrentPeriod == expectedPeriod &&
+        viewModel.TopApps.Count == expectedTopApps &&
+        viewModel.AllApplications.Count == 0 &&
+        viewModel.TrafficHistory.Count == 0,
+        $"{scenario} ViewModel presentation retains the current observable status, text, period, collection, and initial traffic state");
+    Require(provider.GetManagerCalls == (expectedStatus == RouterPilotStatus.Active ? 1 : 0),
+        $"{scenario} typed presentation retains the existing full-table follow-up condition");
+}
+
+static DataStatisticsViewModel CreateViewModelWithProvider(FakeDataStatisticsReader reader, IActiveRouterContext context,
+    ThrowingRouterManagerProvider provider) =>
+    new(CreateService(reader, provider, context), new ClientInventoryState(), new ClientProfileService(), context);
+
+static void RequireFact(
+    DataStatisticsReadResult result,
+    DataStatisticsCapabilitySupport expectedSupport,
+    DataStatisticsOperatingState expectedOperatingState,
+    DataStatisticsReadAvailability expectedReadAvailability,
+    string expectedProfileId,
+    long expectedVersion,
+    string message)
+{
+    DataStatisticsCapabilityReadFact? fact = result.CapabilityFact;
+    Require(fact is not null &&
+        fact.Support == expectedSupport &&
+        fact.OperatingState == expectedOperatingState &&
+        fact.ReadAvailability == expectedReadAvailability &&
+        fact.Context.RouterProfileId == expectedProfileId &&
+        fact.Context.Version == expectedVersion &&
+        fact.Status == result.Status &&
+        fact.Snapshot == result.Snapshot &&
+        fact.TrafficSnapshot == result.TrafficSnapshot &&
+        fact.ToLegacyAvailability() == result.Availability,
+        message);
+}
+
+static DataStatisticsStatus ActiveStatus() => new() { FlowStatisticsEnabled = true, DpiStatus = "1" };
+
+static NetworkTrafficSnapshot ValidTraffic() => new()
+{
+    InterfaceName = "wan",
+    ReceivedBytes = 100,
+    TransmittedBytes = 50,
+    IsValid = true,
+    CapturedAtUtc = DateTime.UnixEpoch
+};
+
+static void RunOnSta(Action action)
+{
+    Exception? failure = null;
+    using var completed = new ManualResetEventSlim();
+    var thread = new Thread(() =>
+    {
+        try { action(); }
+        catch (Exception exception) { failure = exception; }
+        finally { completed.Set(); }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    completed.Wait();
+    if (failure is not null)
+        throw new InvalidOperationException("Data Statistics ViewModel fixture failed.", failure);
+}
+
+static DataStatisticsService CreateService(FakeDataStatisticsReader reader,
+    ThrowingRouterManagerProvider? provider = null,
+    IActiveRouterContext? context = null) =>
+    new(provider ?? new ThrowingRouterManagerProvider(), reader,
+        context ?? new HarnessActiveRouterContext("router-a", version: 1));
+
+sealed class FakeDataStatisticsReader : IDataStatisticsReader, IDataStatisticsReadSession
+{
+    public List<string> Calls { get; } = [];
+    public Func<CancellationToken, Task<NetworkTrafficSnapshot>> Traffic { get; set; } =
+        _ => Task.FromResult(new NetworkTrafficSnapshot());
+    public Func<CancellationToken, Task<DataStatisticsStatus>> Status { get; set; } =
+        _ => Task.FromResult(new DataStatisticsStatus());
+    public Func<CancellationToken, Task<DataStatisticsSnapshot>> TopApps { get; set; } =
+        _ => Task.FromResult(new DataStatisticsSnapshot());
+
+    public Task<IDataStatisticsReadSession> OpenReadSessionAsync(CancellationToken cancellationToken = default)
+    {
+        Calls.Add("Open");
+        return Task.FromResult<IDataStatisticsReadSession>(this);
+    }
+
+    public Task<NetworkTrafficSnapshot> GetNetworkTrafficSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        Calls.Add("Traffic");
+        return Traffic(cancellationToken);
+    }
+
+    public Task<DataStatisticsStatus> GetDataStatisticsStatusAsync(CancellationToken cancellationToken = default)
+    {
+        Calls.Add("Status");
+        return Status(cancellationToken);
+    }
+
+    public Task<DataStatisticsSnapshot> GetTopAppFlowStatisticsAsync(CancellationToken cancellationToken = default)
+    {
+        Calls.Add("TopApps");
+        return TopApps(cancellationToken);
+    }
+}
+
+sealed class ThrowingRouterManagerProvider : IRouterManagerProvider
+{
+    public int GetManagerCalls { get; private set; }
+
+    public Task<RouterManager> GetRouterManagerAsync(CancellationToken cancellationToken = default) =>
+        Task.FromException<RouterManager>(CreateReadFailure());
+
+    public void Invalidate() { }
+    public Task ResetAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private Exception CreateReadFailure()
+    {
+        GetManagerCalls++;
+        return new InvalidOperationException("Normal Data Statistics reads must use IDataStatisticsReader.");
+    }
+}
+
+sealed class HarnessActiveRouterContext : IActiveRouterContext
+{
+    private RouterProfile _profile;
+
+    public HarnessActiveRouterContext(string profileId, long version)
+    {
+        _profile = new RouterProfile { Id = profileId };
+        Version = version;
+    }
+
+    public RouterProfile CurrentProfile => _profile;
+    public string CurrentProfileId => _profile.Id;
+    public bool TryGetCurrentProfileId(out string profileId)
+    {
+        profileId = _profile.Id;
+        return !string.IsNullOrWhiteSpace(profileId);
+    }
+    public long Version { get; private set; }
+    public void InvalidateSession() => Version++;
+
+    public void Switch(string profileId)
+    {
+        _profile = new RouterProfile { Id = profileId };
+        Version++;
+    }
+}

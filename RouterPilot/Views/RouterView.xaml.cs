@@ -84,9 +84,20 @@ public partial class RouterView : UserControl
         else if (RouterTabs.SelectedIndex == 6) await RefreshPerformanceAsync();
     }
 
-    public void NavigateToLogs() => RouterTabs.SelectedIndex = 9;
+    public void NavigateToLogs()
+    {
+        RouterTabs.SelectedIndex = 7;
+        RouterLogsExpander.IsExpanded = true;
+        RouterLogsExpander.BringIntoView();
+    }
 
     public void NavigateToFirmware() => RouterTabs.SelectedIndex = 8;
+
+    private void PackageInventoryExpander_Expanded(object sender, RoutedEventArgs e)
+    {
+        if (PackageInventoryContent.Content is null)
+            PackageInventoryContent.Content = new PluginPackagesView();
+    }
 
     private void RouterView_Unloaded(object sender, RoutedEventArgs e)
     {

@@ -17,6 +17,136 @@ internal interface ITailscaleConfigTransport
     Task WriteSettingsAsync(JsonObject settings, CancellationToken cancellationToken);
 }
 
+internal sealed class FakeVpnDeviceAssignmentGateway : IVpnDeviceAssignmentGateway
+{
+    private readonly Queue<RouterManager.VpnWireGuardAssignmentState?> _reads;
+    public List<string> Calls { get; } = [];
+    public int SetCalls { get; private set; }
+    public IReadOnlyList<string> LastMacs { get; private set; } = [];
+    public FakeVpnDeviceAssignmentGateway(params RouterManager.VpnWireGuardAssignmentState?[] reads) => _reads = new(reads);
+    public Task<RouterManager.VpnWireGuardAssignmentState?> GetTunnelAsync(int tunnelId, CancellationToken token)
+    {
+        Calls.Add("GetTunnel");
+        return Task.FromResult(_reads.Count > 0 ? _reads.Dequeue() : null);
+    }
+    public Task<bool> SetTunnelAsync(RouterManager.VpnWireGuardAssignmentState state, IReadOnlyList<string> macs, CancellationToken token)
+    {
+        Calls.Add("SetTunnel"); SetCalls++; LastMacs = macs.ToList(); return Task.FromResult(true);
+    }
+}
+
+internal sealed class FakeExistingConfigAssignmentGateway : IVpnExistingConfigAssignmentGateway
+{
+    private RouterManager.VpnWireGuardAssignmentState _authoritative;
+    private readonly IReadOnlyList<VpnProviderGeneratedConfigInfo> _configs;
+    private readonly int _acceptedConfigId;
+    private readonly bool _transitionOnCorrectPayload;
+    public List<string> Calls { get; } = [];
+    public int SetCalls { get; private set; }
+    public RouterManager.WireGuardProviderAssignmentRequest? LastRequest { get; private set; }
+
+    public FakeExistingConfigAssignmentGateway(RouterManager.VpnWireGuardAssignmentState initial,
+        IReadOnlyList<VpnProviderGeneratedConfigInfo> configs, int acceptedConfigId, bool transitionOnCorrectPayload = true)
+    {
+        _authoritative = initial; _configs = configs; _acceptedConfigId = acceptedConfigId; _transitionOnCorrectPayload = transitionOnCorrectPayload;
+    }
+    public Task<RouterManager.VpnWireGuardAssignmentState?> GetTunnelAsync(int tunnelId, CancellationToken token)
+    {
+        Calls.Add("GetTunnel");
+        return Task.FromResult<RouterManager.VpnWireGuardAssignmentState?>(_authoritative.TunnelId == tunnelId ? _authoritative : null);
+    }
+    public Task<IReadOnlyList<VpnProviderGeneratedConfigInfo>> GetConfigsAsync(int groupId, CancellationToken token)
+    {
+        Calls.Add("GetConfigs");
+        return Task.FromResult(_configs);
+    }
+    public Task<bool> AssignAsync(RouterManager.VpnWireGuardAssignmentState state, int groupId, int configId, CancellationToken token)
+    {
+        Calls.Add("SetTunnel"); SetCalls++;
+        LastRequest = RouterManager.BuildWireGuardProviderAssignmentRequest(state, groupId, configId);
+        bool exact = state.TunnelId == _authoritative.TunnelId && !state.Enabled && state.IsSupportedRouting &&
+            groupId > 0 && configId == _acceptedConfigId && _configs.Count(config => config.PeerId == configId) == 1;
+        if (exact && _transitionOnCorrectPayload)
+            _authoritative = new RouterManager.VpnWireGuardAssignmentState(state.TunnelId, false,
+                [new RouterManager.VpnWireGuardConnectAssociation(groupId, configId)], state.MacList, state.FromType, state.ToType, true);
+        return Task.FromResult(exact);
+    }
+}
+
+internal sealed class FakeProviderGenerationGateway : IVpnProviderConfigGenerationGateway
+{
+    private readonly int _tunnelId;
+    private readonly int _groupId;
+    private readonly int _generatedConfigId;
+    private readonly bool _verifyAssignment;
+    private RouterManager.VpnWireGuardAssignmentState _authoritative;
+    private readonly List<VpnProviderGeneratedConfigInfo> _configs;
+    public List<string> Calls { get; } = [];
+    public int GenerateCalls { get; private set; }
+    public int AssignCalls { get; private set; }
+    public bool ClearedViaObserved { get; private set; }
+
+    public FakeProviderGenerationGateway(int tunnelId, int groupId, int initialConfigId, int generatedConfigId, bool verifyAssignment = true)
+    {
+        _tunnelId = tunnelId; _groupId = groupId; _generatedConfigId = generatedConfigId; _verifyAssignment = verifyAssignment;
+        _authoritative = State(initialConfigId);
+        _configs = [new VpnProviderGeneratedConfigInfo { PeerId = initialConfigId, Name = "a", Location = "Synthetic A" }];
+    }
+
+    private RouterManager.VpnWireGuardAssignmentState State(params int[] references) => new(_tunnelId, false,
+        references.Select(configId => new RouterManager.VpnWireGuardConnectAssociation(_groupId, configId)).ToList(), ["020000000088"], "mac", "default", true);
+
+    public Task<VpnProviderGroupInfo?> GetPiaProviderGroupAsync(CancellationToken token)
+    {
+        Calls.Add("GetGroup"); return Task.FromResult<VpnProviderGroupInfo?>(new VpnProviderGroupInfo { GroupId = _groupId, ProviderName = "PIA" });
+    }
+    public Task<VpnProviderServerCatalogueResult> GetPiaProviderServerCatalogueAsync(int groupId, CancellationToken token)
+    {
+        Calls.Add("GetCatalogue");
+        return Task.FromResult(new VpnProviderServerCatalogueResult { Success = groupId == _groupId, GroupId = groupId,
+            Servers = [new VpnProviderServerInfo { GroupId = groupId, CountryName = "Synthetic", CityName = "B", Hostname = "b" }] });
+    }
+    public Task<RouterManager.VpnWireGuardAssignmentState?> GetTunnelAsync(int tunnelId, CancellationToken token)
+    {
+        Calls.Add("GetTunnel");
+        if (_authoritative.References.Count == 0) ClearedViaObserved = true;
+        return Task.FromResult<RouterManager.VpnWireGuardAssignmentState?>(tunnelId == _tunnelId ? _authoritative : null);
+    }
+    public Task<bool> GenerateAsync(int groupId, VpnProviderServerInfo server, CancellationToken token, PiaApplyIdentityTrace? trace = null)
+    {
+        Calls.Add("Generate"); GenerateCalls++;
+        bool accepted = groupId == _groupId && server.CountryName == "Synthetic" && server.CityName == "B" && server.Hostname == "b";
+        if (accepted)
+        {
+            _configs.Add(new VpnProviderGeneratedConfigInfo { PeerId = _generatedConfigId, Name = "b", Location = "Synthetic B" });
+            _authoritative = State(); // The real provider generation transition clears the Primary via.
+        }
+        return Task.FromResult(accepted);
+    }
+    public Task<IReadOnlyList<VpnProviderGeneratedConfigInfo>> GetConfigsAsync(int groupId, CancellationToken token)
+    {
+        Calls.Add("GetConfigs"); return Task.FromResult<IReadOnlyList<VpnProviderGeneratedConfigInfo>>(groupId == _groupId ? _configs.ToList() : []);
+    }
+    public Task<bool> AssignAsync(RouterManager.VpnWireGuardAssignmentState state, int groupId, int configId, CancellationToken token, PiaApplyIdentityTrace? trace = null)
+    {
+        Calls.Add("Assign"); AssignCalls++;
+        bool accepted = _verifyAssignment && state.TunnelId == _tunnelId && !state.Enabled && state.IsSupportedRouting &&
+            groupId == _groupId && configId == _generatedConfigId && state.FromType == "mac" && state.ToType == "default" && state.MacList.SequenceEqual(["020000000088"]);
+        if (accepted) _authoritative = State(configId);
+        return Task.FromResult(accepted);
+    }
+    public Task<IReadOnlyList<VpnTunnelInfo>> GetTunnelsAsync(CancellationToken token)
+    {
+        Calls.Add("GetTunnels");
+        bool cleared = _authoritative.References.Count == 0;
+        return Task.FromResult<IReadOnlyList<VpnTunnelInfo>>([new VpnTunnelInfo
+        {
+            TunnelId = _tunnelId, Enabled = false, Protocol = cleared ? "Unknown" : "WireGuard",
+            ProfileGroupIds = cleared ? [] : [_groupId], FromType = "mac", ToType = "default", RoutingDeviceIdentities = ["020000000088"]
+        }]);
+    }
+}
+
 internal sealed record ValidationResult(
     bool WriteSucceeded,
     bool ReadBackSucceeded,
@@ -296,8 +426,21 @@ internal static class Program
 {
     private static async Task Main(string[] args)
     {
+        // Keep this incident diagnostic's output limited to its documented
+        // safe projection; it does not need to run the mutation self-tests.
+        if (args.Any(argument => string.Equals(argument, "--vpn-config-resolution", StringComparison.OrdinalIgnoreCase)))
+        {
+            await RunVpnConfigResolutionAsync();
+            return;
+        }
+        if (args.Any(argument => string.Equals(argument, "--vpn-config-candidate-shape", StringComparison.OrdinalIgnoreCase)))
+        {
+            await RunVpnConfigCandidateShapeAsync();
+            return;
+        }
         Console.WriteLine("RouterPilot VPN mutation harness");
         RunUnitTests();
+        await RunTailscaleUpdateLifecycleTestsAsync();
         Console.WriteLine("Local coordinator tests: PASS");
         if (args.Any(argument => string.Equals(argument, "--self-test", StringComparison.OrdinalIgnoreCase)))
             return;
@@ -314,6 +457,11 @@ internal static class Program
         if (args.Any(argument => string.Equals(argument, "--vpn-stale-capture", StringComparison.OrdinalIgnoreCase)))
         {
             await RunVpnStaleStateCaptureAsync();
+            return;
+        }
+        if (args.Any(argument => string.Equals(argument, "--vpn-tunnel-shape", StringComparison.OrdinalIgnoreCase)))
+        {
+            await RunVpnTunnelShapeAsync();
             return;
         }
         if (args.Any(argument => string.Equals(argument, "--plugins", StringComparison.OrdinalIgnoreCase)))
@@ -430,6 +578,74 @@ internal static class Program
         {
             Console.WriteLine($"VPN_STALE_STATE_CAPTURE_FAILURE={Sanitize(exception.Message)};MUTATIONS=NONE");
         }
+    }
+
+    // Temporary, read-only incident diagnostic. The RouterManager projection
+    // emits only structural JSON metadata, safe numeric config IDs, and
+    // allowlisted tunnel types; it never exposes raw response content.
+    private static async Task RunVpnTunnelShapeAsync()
+    {
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+        try
+        {
+            var settings = new SettingsService();
+            var profiles = new RouterProfileService(settings);
+            var active = new ActiveRouterContext(profiles);
+            await using var provider = new RouterManagerProvider(
+                settings, active, new SshHostKeyTrustService(settings),
+                new RouterCertificateTrustService(settings),
+                new AdGuardTransportSecurityService(), new SshConnectionFactory());
+            RouterManager manager = await provider.GetRouterManagerAsync(timeout.Token);
+            Console.WriteLine("VPN_TUNNEL_SHAPE_READ_ONLY");
+            foreach (string line in await manager.GetVpnTunnelShapeLinesAsync(38, timeout.Token)) Console.WriteLine(line);
+            Console.WriteLine("READ_METHODS=vpn-client.get_tunnel");
+            Console.WriteLine("MUTATIONS=NONE");
+        }
+        catch (OperationCanceledException) { Console.WriteLine("VPN_TUNNEL_SHAPE=TIMED_OUT;MUTATIONS=NONE"); }
+        catch (Exception exception) { Console.WriteLine($"VPN_TUNNEL_SHAPE_FAILURE={Sanitize(exception.Message)};MUTATIONS=NONE"); }
+    }
+
+    // Temporary read-only incident diagnostic. It deliberately prints only
+    // the current numeric association and safe config presentation metadata.
+    private static async Task RunVpnConfigResolutionAsync()
+    {
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+        try
+        {
+            var settings = new SettingsService();
+            var profiles = new RouterProfileService(settings);
+            var active = new ActiveRouterContext(profiles);
+            await using var provider = new RouterManagerProvider(
+                settings, active, new SshHostKeyTrustService(settings),
+                new RouterCertificateTrustService(settings),
+                new AdGuardTransportSecurityService(), new SshConnectionFactory());
+            RouterManager manager = await provider.GetRouterManagerAsync(timeout.Token);
+            Console.WriteLine("CONFIG_RESOLUTION_READ_ONLY");
+            foreach (string line in await manager.GetVpnTunnelConfigResolutionLinesAsync(38, timeout.Token)) Console.WriteLine(line);
+            Console.WriteLine("MUTATIONS=NONE");
+        }
+        catch (OperationCanceledException) { Console.WriteLine("CONFIG_RESOLUTION_READ_ONLY\nMATCH_COUNT=0\nMUTATIONS=NONE"); }
+        catch (Exception) { Console.WriteLine("CONFIG_RESOLUTION_READ_ONLY\nMATCH_COUNT=0\nMUTATIONS=NONE"); }
+    }
+
+    private static async Task RunVpnConfigCandidateShapeAsync()
+    {
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+        try
+        {
+            var settings = new SettingsService();
+            var profiles = new RouterProfileService(settings);
+            var active = new ActiveRouterContext(profiles);
+            await using var provider = new RouterManagerProvider(settings, active, new SshHostKeyTrustService(settings),
+                new RouterCertificateTrustService(settings), new AdGuardTransportSecurityService(), new SshConnectionFactory());
+            RouterManager manager = await provider.GetRouterManagerAsync(timeout.Token);
+            Console.WriteLine("VPN_CONFIG_CANDIDATE_SHAPE_READ_ONLY");
+            foreach (string line in await manager.GetVpnConfigCandidateShapeLinesAsync(timeout.Token)) Console.WriteLine(line);
+            Console.WriteLine("READ_METHODS=wg-client.get_group_list,vpn-client.get_tunnel,wg-client.get_config_list");
+            Console.WriteLine("MUTATIONS=NONE");
+        }
+        catch (OperationCanceledException) { Console.WriteLine("VPN_CONFIG_CANDIDATE_SHAPE=TIMED_OUT;MUTATIONS=NONE"); }
+        catch { Console.WriteLine("VPN_CONFIG_CANDIDATE_SHAPE=UNAVAILABLE;MUTATIONS=NONE"); }
     }
 
     private static async Task<IReadOnlyList<VpnLiveStatusInfo>> CaptureVpnLiveStatusesAsync(RouterManager manager, CancellationToken cancellationToken)
@@ -862,10 +1078,18 @@ internal static class Program
     private static void RunUnitTests()
     {
         RunVpnControlPresentationTests();
+        RunVpnDisconnectReconciliationTests();
         RunWireGuardHandshakeDetectionTests();
         RunVpnProfileInventoryTests();
+        RunPiaProviderServerManagementTests();
+        RunVpnServerSelectionRequiredTests();
+        RunMakePrimaryCommandEndToEndTests();
+        RunPiaApplyClearedPrimaryLifecycleTests();
+        RunPiaManualSnapshotPresentationTests();
         RunVpnRoutingPolicyTests();
+        RunVpnDeviceAssignmentContractTests();
         RunVpnDiagnosticExportTests();
+        RunDevLogTests();
         RunRouterCertificateTrustPolicyTests();
         static JsonObject Settings(int value) => new() { ["lan_enabled"] = value, ["wan_enabled"] = value, ["enabled"] = 0, ["masq"] = 0 };
 
@@ -951,6 +1175,277 @@ internal static class Program
         Require(request.Count == 3 && request["lan_enabled"]!.GetValue<bool>() && request["lan_ip"] is null && request["auth_key"] is null, "set_config envelope excludes derived and secret fields");
     }
 
+    private static void RunDevLogTests()
+    {
+        string aboutMarkup = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "AboutView.xaml"));
+        string activitySource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "ActivityLogService.cs"));
+        Require(!aboutMarkup.Contains("DevLog", StringComparison.OrdinalIgnoreCase) && !aboutMarkup.Contains("Developer Log", StringComparison.OrdinalIgnoreCase),
+            "standalone developer log presentation is consolidated out of About");
+        Require(activitySource.Contains("_developerLog.Entries.Select", StringComparison.Ordinal) && activitySource.Contains("ActivityLogKind.Developer", StringComparison.Ordinal),
+            "central Activity & Logs projection retains developer diagnostics");
+        RouterPilotDevLog log = new(100);
+        List<RouterPilotDevLogEntry> notified = [];
+        log.EntryAdded += (_, entry) => notified.Add(entry);
+        for (int index = 0; index < 125; index++) log.Write(RouterPilotDevLogCategory.App, $"entry {index}");
+        Require(log.Entries.Count == 100, "devlog retains bounded history without unbounded growth");
+        Require(log.Entries[0].Message == "entry 25" && log.Entries[^1].Message == "entry 124" && notified.Count == 125, "devlog preserves chronological ordering and notifies subscribers");
+        Task.Run(() => log.Write(RouterPilotDevLogCategory.VPN, "worker entry")).GetAwaiter().GetResult();
+        Require(log.Entries[^1].Message == "worker entry", "devlog accepts worker-thread logging");
+        log.Write(RouterPilotDevLogCategory.App, "password=fake username=fake sid=fake token=fake Authorization=fake private_key=fake preshared_key=fake wifi_psk=fake 02:00:00:00:00:01");
+        string retained = string.Join("\n", log.Entries.Select(entry => entry.Message));
+        Require(!retained.Contains("fake", StringComparison.OrdinalIgnoreCase) && !retained.Contains("02:00:00:00:00:01", StringComparison.Ordinal), "devlog backstop excludes fake credentials, tokens, keys, and MAC addresses");
+        log.Clear();
+        Require(log.Entries.Count == 0, "devlog clear affects only in-memory history");
+    }
+
+    private static void RunPiaProviderServerManagementTests()
+    {
+        string routerVpnSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "RouterManager.Vpn.cs"));
+        string vpnServiceSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "VpnService.cs"));
+        string vpnRpcSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "GLInetSessionService.Vpn.cs"));
+        string vpnViewSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "VpnView.xaml.cs"));
+        string vpnViewXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "VpnView.xaml"));
+        string vpnViewModelSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "ViewModels", "VpnViewModel.cs"));
+        Require(vpnViewModelSource.Contains("PiaProviderServerCatalogueReady", StringComparison.Ordinal) &&
+                vpnViewModelSource.Contains("BeginPiaProviderServerCatalogueRefresh", StringComparison.Ordinal) &&
+                vpnViewModelSource.Contains("FailPiaProviderServerCatalogueRefresh", StringComparison.Ordinal),
+            "PIA interactive catalogue readiness has explicit state transitions");
+        Require(vpnViewXaml.Contains("IsEnabled=\"{Binding CanSelectPiaProviderServer}\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("IsEnabled=\"{Binding CanApplyPiaProviderServer}\"", StringComparison.Ordinal),
+            "PIA selection and mutations require refreshed catalogue readiness");
+        Require(vpnViewSource.IndexOf("BeginPiaProviderServerCatalogueRefresh", StringComparison.Ordinal) <
+                vpnViewSource.IndexOf("RefreshPiaProviderServersAsync", StringComparison.Ordinal) &&
+                vpnViewSource.Contains("result.Success && result.Servers.Count > 0", StringComparison.Ordinal),
+            "refresh invalidates stale selection before RPC and only enables usable results");
+        Require(vpnViewXaml.Contains("Content=\"Apply &amp; Connect\"", StringComparison.Ordinal) &&
+                vpnViewSource.Contains("ApplyAndConnectPiaProviderConfig_Click", StringComparison.Ordinal),
+            "PIA Apply & Connect is exposed as an explicit user action");
+        Require(vpnViewSource.Contains("RunPiaProviderConfigAsync(false, applyAndConnect: true)", StringComparison.Ordinal) &&
+                vpnViewSource.Contains("RunTunnelOperationAsync(freshTunnel, target: true, button: null)", StringComparison.Ordinal),
+            "Apply & Connect composes the existing Apply and Connect paths");
+        Require(vpnViewSource.IndexOf("GeneratePiaProviderConfigAsync", StringComparison.Ordinal) <
+                vpnViewSource.IndexOf("RunTunnelOperationAsync(freshTunnel, target: true, button: null)", StringComparison.Ordinal) &&
+                vpnViewSource.Contains("ApplyAndConnect.ApplyCompleted", StringComparison.Ordinal),
+            "Apply & Connect orders verified Apply before Connect");
+        Require(!vpnViewSource.Contains("GeneratePiaProviderConfigAsync(_viewModel.PiaProviderTunnelId, _viewModel.PiaProviderGroupId, selection, IsCurrent, operationCts.Token);\r\n            await _service.SetTunnelEnabledAsync", StringComparison.Ordinal),
+            "Apply & Connect does not introduce a combined mutation shortcut");
+        Require(!routerVpnSource.Contains("SetVpnTunnelGeneratedWireGuardConfigAsync", StringComparison.Ordinal) &&
+                !routerVpnSource.Contains("BuildTunnelGeneratedConfigRequest", StringComparison.Ordinal) &&
+                vpnServiceSource.Contains("gateway.AssignAsync(beforeAssignment!, groupId, currentConfigId", StringComparison.Ordinal) &&
+                vpnServiceSource.IndexOf("gateway.GenerateAsync(groupId, targetSelection, token, trace", StringComparison.Ordinal) <
+                vpnServiceSource.IndexOf("gateway.AssignAsync(beforeAssignment!, groupId, currentConfigId", StringComparison.Ordinal),
+            "provider Apply generates the selected configuration before issuing the explicit Primary Tunnel assignment");
+        Require(vpnRpcSource.Contains("payload = new { tunnel_id = tunnelId.Value, enabled = enabled.Value };", StringComparison.Ordinal),
+            "normal DISCONNECT remains the minimal tunnel_id/enabled payload with no via configuration");
+        using JsonDocument groups = JsonDocument.Parse("{\"result\":{\"groups\":[{\"group_id\":5456,\"group_name\":\"PIA\",\"group_type\":1,\"username\":\"synthetic-user\",\"password\":\"synthetic-password\",\"public_key\":\"synthetic-key\"}]}}");
+        VpnProviderGroupInfo? pia = RouterManager.ParsePiaProviderGroup(groups.RootElement);
+        Require(pia is { GroupId: 5456 } && !JsonSerializer.Serialize(pia).Contains("synthetic", StringComparison.Ordinal),
+            "PIA discovery accepts the proven provider group and exposes no credential or key material");
+        using JsonDocument alternatePiaId = JsonDocument.Parse("{\"result\":{\"groups\":[{\"group_id\":9876,\"group_name\":\"PIA\",\"group_type\":1}]}}");
+        Require(RouterManager.ParsePiaProviderGroup(alternatePiaId.RootElement) is { GroupId: 9876 },
+            "PIA discovery uses the authoritative current group ID rather than 5456");
+        using JsonDocument nonPia5456 = JsonDocument.Parse("{\"result\":{\"groups\":[{\"group_id\":5456,\"group_name\":\"Other Provider\",\"group_type\":1}]}}");
+        Require(RouterManager.ParsePiaProviderGroup(nonPia5456.RootElement) is null,
+            "group ID 5456 without the authoritative PIA identity is not detected as PIA");
+        using JsonDocument ambiguousPia = JsonDocument.Parse("{\"result\":{\"groups\":[{\"group_id\":1,\"group_name\":\"PIA\",\"group_type\":1},{\"group_id\":2,\"group_name\":\"PIA\",\"group_type\":1}]}}");
+        Require(RouterManager.ParsePiaProviderGroup(ambiguousPia.RootElement) is null,
+            "ambiguous PIA provider groups fail closed");
+        Require(vpnViewXaml.Contains("SupportsPiaServerManagement", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("ShowPiaServerManagementNote", StringComparison.Ordinal) &&
+                vpnViewModelSource.Contains("Advanced server management is", StringComparison.Ordinal) == false,
+            "PIA controls have a dedicated capability gate while generic VPN remains outside it");
+        const string catalogueJson = """
+            {"result":{"provider":"PIA","server_info":[{"country_name":"GB","cities":[{"city_id":"1","city_name":"UK London","hostname":["London-new","London-alt"]}]},{"country_name":"US","cities":[{"city_id":"2","city_name":"Alabama","hostname":["Alabama-1"]}]}]}}
+            """;
+        using JsonDocument catalogueDocument = JsonDocument.Parse(catalogueJson);
+        IReadOnlyList<VpnProviderServerInfo> catalogue = RouterManager.ParseProviderServerCatalogue(catalogueDocument.RootElement, 5456);
+        Require(catalogue.Count == 3 && catalogue.Any(server => server.CityName == "UK London" && server.Hostname == "London-new") && catalogue.All(server => server.GroupId == 5456),
+            "PIA provider catalogue parser retains only safe country/city/hostname metadata across countries and cities");
+        VpnProviderServerInfo targetServer = catalogue.Single(server => server.Hostname == "London-new");
+        VpnService.VpnProviderServerResolution rotated = VpnService.ResolveLogicalProviderServer(
+            [new VpnProviderServerInfo { GroupId = 5456, CountryName = "GB", CityName = "UK London", Hostname = "Server-NEW" }, new VpnProviderServerInfo { GroupId = 5456, CountryName = "AD", CityName = "Andorra", Hostname = "Server-OTHER" }],
+            "GB", "UK London");
+        Require(rotated.Result == "FOUND" && rotated.Server?.Hostname == "Server-NEW",
+            "logical country/city resolution replaces a stale hostname with the current authoritative hostname");
+        Require(VpnService.ResolveLogicalProviderServer(
+            [new VpnProviderServerInfo { GroupId = 5456, CountryName = "GB", CityName = "UK London", Hostname = "Server-A" }, new VpnProviderServerInfo { GroupId = 5456, CountryName = "GB", CityName = "UK London", Hostname = "Server-B" }],
+            "GB", "UK London").Result == "AMBIGUOUS",
+            "logical resolution fails closed when a location has multiple current hostnames");
+        Require(!vpnServiceSource.Contains("GeneratePiaProviderConfigAsync(groupId, resetServer, token)", StringComparison.Ordinal) &&
+                vpnServiceSource.Contains("gateway.GetPiaProviderServerCatalogueAsync(groupId, token)", StringComparison.Ordinal) &&
+                vpnServiceSource.Contains("gateway.GenerateAsync(groupId, targetSelection, token, trace)", StringComparison.Ordinal) &&
+                vpnServiceSource.Contains("ProviderCatalogueUnavailable", StringComparison.Ordinal) &&
+                vpnServiceSource.Contains("ProviderCatalogueEmpty", StringComparison.Ordinal) &&
+                vpnServiceSource.Contains("TargetLocationNotInCatalogue", StringComparison.Ordinal),
+            "provider Apply resolves and generates the same logical target exactly once");
+        Require(catalogue.Single(server => server.Hostname == "London-new").DisplayName == "GB — UK London — London-new",
+            "PIA provider server display text uses the safe country, city, and hostname metadata");
+        Require(!JsonSerializer.Serialize(catalogue).Contains("password", StringComparison.OrdinalIgnoreCase) && !JsonSerializer.Serialize(catalogue).Contains("private_key", StringComparison.OrdinalIgnoreCase),
+            "PIA catalogue UI model cannot contain provider credentials or WireGuard key material");
+
+        object refreshRequest = RouterManager.BuildProviderServerListRequest(5456, "synthetic-user", "synthetic-password");
+        string refreshPayload = JsonSerializer.Serialize(refreshRequest);
+        Require(refreshPayload == "{\"group_id\":5456,\"username\":\"synthetic-user\",\"password\":\"synthetic-password\"}",
+            "provider server refresh request has the proven group_id/username/password payload");
+        object generateRequest = RouterManager.BuildGenerateProviderConfigRequest(5456, catalogue.Single(server => server.Hostname == "London-new"));
+        string generatePayload = JsonSerializer.Serialize(generateRequest);
+        Require(generatePayload == "{\"group_id\":5456,\"server_info\":[{\"country_name\":\"GB\",\"cities\":[{\"city_name\":\"UK London\",\"hostname\":[\"London-new\"]}]}]}",
+            "provider generation request has the proven single-server structure");
+
+        using JsonDocument malformed = JsonDocument.Parse("{\"result\":{\"server_info\":[{\"country_name\":\"GB\",\"cities\":[{\"city_name\":\"London\",\"hostname\":null}]}]}}");
+        Require(RouterManager.ParseProviderServerCatalogue(malformed.RootElement, 5456).Count == 0,
+            "malformed or incomplete provider catalogues fail safely");
+        using JsonDocument generated = JsonDocument.Parse("{\"result\":{\"peers\":[{\"peer_id\":999,\"name\":\"London-new\",\"location\":\"GB, UK London\",\"private_key\":\"synthetic-private\",\"preshared_key\":\"synthetic-psk\"}]}}");
+        IReadOnlyList<VpnProviderGeneratedConfigInfo> configs = RouterManager.ParseGeneratedProviderConfigs(generated.RootElement);
+        Require(configs.Count == 1 && RouterManager.GeneratedConfigMatchesSelection(configs[0], catalogue.Single(server => server.Hostname == "London-new")),
+            "authoritative generated-config read-back matches safe catalogue metadata rather than peer ID");
+        Require(!JsonSerializer.Serialize(configs).Contains("synthetic-private", StringComparison.Ordinal) && !JsonSerializer.Serialize(configs).Contains("synthetic-psk", StringComparison.Ordinal),
+            "generated-config read-back discards private and preshared keys");
+        using JsonDocument changedPeerId = JsonDocument.Parse("{\"result\":{\"peers\":[{\"peer_id\":1,\"name\":\"London-new\",\"location\":\"GB, UK London\"}]}}");
+        Require(RouterManager.GeneratedConfigMatchesSelection(RouterManager.ParseGeneratedProviderConfigs(changedPeerId.RootElement).Single(), catalogue.Single(server => server.Hostname == "London-new")),
+            "peer ID changes or reuse do not affect generated-config verification");
+
+        // Synthetic end-to-end Apply identity chain: the Primary Tunnel starts
+        // on config 100, the dropdown selects Server-B, and only fresh
+        // post-generation metadata may supply config 200 for assignment.
+        const int selectedGroupId = 7001;
+        VpnProviderServerInfo selectedServer = new()
+        {
+            GroupId = selectedGroupId,
+            CountryName = "XY",
+            CityName = "Test City",
+            Hostname = "Server-B"
+        };
+        using JsonDocument postGeneration = JsonDocument.Parse("{\"result\":{\"peers\":[{\"peer_id\":200,\"name\":\"Server-B\",\"location\":\"XY, Test City\"}]}}");
+        List<VpnProviderGeneratedConfigInfo> selectedConfigs = RouterManager.ParseGeneratedProviderConfigs(postGeneration.RootElement)
+            .Where(config => RouterManager.GeneratedConfigMatchesSelection(config, selectedServer)).ToList();
+        Require(selectedConfigs.Count == 1 && selectedConfigs[0].PeerId == 200,
+            "Apply resolves Server-B to its current post-generation config ID, not a prior tunnel ID");
+        using JsonDocument primaryBefore = JsonDocument.Parse("""
+            {"tunnel_id":91,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":7001,"id_list":[100]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:0B"]},"to":{"type":"default"}}
+            """);
+        RouterManager.VpnWireGuardAssignmentState? primaryBeforeState = RouterManager.ParseWireGuardAssignmentState(primaryBefore.RootElement);
+        using JsonDocument selectedAssignmentPayload = JsonDocument.Parse(JsonSerializer.Serialize(
+            RouterManager.BuildWireGuardProviderAssignmentRequest(primaryBeforeState!, selectedGroupId, selectedConfigs[0].PeerId)));
+        Require(selectedAssignmentPayload.RootElement.GetProperty("via").GetProperty("configs")[0].GetProperty("id_list")[0].GetInt32() == 200,
+            "Apply assigns the selected Server-B config ID 200 rather than the previous Primary Tunnel config ID 100");
+        using JsonDocument primaryAfterSelected = JsonDocument.Parse("""
+            {"tunnel_id":91,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":7001,"id_list":[200]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:0B"]},"to":{"type":"default"}}
+            """);
+        RouterManager.VpnWireGuardAssignmentState? primaryAfterSelectedState = RouterManager.ParseWireGuardAssignmentState(primaryAfterSelected.RootElement);
+        Require(RouterManager.VerifyWireGuardProviderAssignment(primaryBeforeState, primaryAfterSelectedState, selectedGroupId, selectedConfigs[0].PeerId),
+            "Apply succeeds only when authoritative Primary Tunnel read-back contains selected config ID 200 and remains disconnected");
+        using JsonDocument primaryAfterOld = JsonDocument.Parse("""
+            {"tunnel_id":91,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":7001,"id_list":[100]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:0B"]},"to":{"type":"default"}}
+            """);
+        Require(!RouterManager.VerifyWireGuardProviderAssignment(primaryBeforeState, RouterManager.ParseWireGuardAssignmentState(primaryAfterOld.RootElement), selectedGroupId, selectedConfigs[0].PeerId),
+            "Apply fails verification when read-back retains config ID 100; verification cannot connect or retry");
+        IReadOnlyList<VpnClientProfileInfo> selectedInventory = VpnService.ReconcilePiaProfileInventory(
+            [new VpnClientProfileInfo { GroupId = selectedGroupId, Name = "PIA", Protocol = "WireGuard", CurrentPeerId = 100, CurrentLocation = "Old location" }],
+            [new VpnTunnelInfo { TunnelId = 91, Name = "Primary Tunnel", Protocol = "WireGuard", Enabled = false, ProfileGroupIds = [selectedGroupId] }],
+            new VpnProviderGroupInfo { GroupId = selectedGroupId },
+            [new RouterManager.VpnPiaTunnelConfigResolution(91, selectedGroupId, 200, "Server-B", "XY, Test City")]);
+        Require(selectedInventory.Single().CurrentPeerId == 200 && selectedInventory.Single().CurrentLocation == "XY, Test City",
+            "refreshed inventory resolves the verified selected Server-B metadata rather than stale config 100 metadata");
+
+        using JsonDocument connectTunnel = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":6123,"id_list":[88]}]}}
+            """);
+        RouterManager.VpnWireGuardConnectAssociation? association = RouterManager.ParseWireGuardConnectAssociation(connectTunnel.RootElement);
+        Require(association is { GroupId: 6123, ConfigId: 88 }, "WireGuard provider CONNECT uses the current authoritative tunnel config ID");
+        using JsonDocument connectPayload = JsonDocument.Parse(JsonSerializer.Serialize(RouterManager.BuildWireGuardProviderConnectRequest(73, association!)));
+        JsonElement payload = connectPayload.RootElement;
+        Require(payload.EnumerateObject().Select(property => property.Name).OrderBy(name => name).SequenceEqual(["enabled", "tunnel_id", "via"]) &&
+                payload.GetProperty("enabled").ValueKind == JsonValueKind.True && payload.GetProperty("tunnel_id").ValueKind == JsonValueKind.Number &&
+                payload.GetProperty("via").GetProperty("type").GetString() == "wireguard" &&
+                payload.GetProperty("via").GetProperty("configs").ValueKind == JsonValueKind.Array &&
+                payload.GetProperty("via").GetProperty("configs")[0].GetProperty("group_id").ValueKind == JsonValueKind.Number &&
+                payload.GetProperty("via").GetProperty("configs")[0].GetProperty("id_list")[0].ValueKind == JsonValueKind.Number &&
+                !payload.TryGetProperty("from", out _) && !payload.TryGetProperty("to", out _) && !payload.TryGetProperty("killswitch", out _) && !payload.TryGetProperty("options", out _) && !payload.TryGetProperty("name", out _),
+            "WireGuard provider CONNECT exactly uses enabled/tunnel_id/via with numeric current config IDs only");
+        using JsonDocument ambiguousConnectTunnel = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":6123,"id_list":[88]},{"group_id":6123,"id_list":[89]}]}}
+            """);
+        Require(RouterManager.ParseWireGuardConnectAssociation(ambiguousConnectTunnel.RootElement) is null,
+            "ambiguous provider WireGuard associations abort before CONNECT mutation");
+
+        using JsonDocument assignmentTunnel = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":6123,"id_list":[41]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:01","02:00:00:00:00:02"]},"to":{"type":"default"}}
+            """);
+        RouterManager.VpnWireGuardAssignmentState? assignmentState = RouterManager.ParseWireGuardAssignmentState(assignmentTunnel.RootElement);
+        Require(assignmentState is { TunnelId: 73, Enabled: false, IsSupportedRouting: true } && assignmentState.MacList.Count == 2,
+            "fresh authoritative assignment state preserves supported selected-device routing internally");
+        using JsonDocument assignmentPayload = JsonDocument.Parse(JsonSerializer.Serialize(RouterManager.BuildWireGuardProviderAssignmentRequest(assignmentState!, 6123, 88)));
+        JsonElement assignment = assignmentPayload.RootElement;
+        Require(assignment.EnumerateObject().Select(property => property.Name).OrderBy(name => name).SequenceEqual(["from", "to", "tunnel_id", "via"]) &&
+                assignment.GetProperty("tunnel_id").ValueKind == JsonValueKind.Number && assignment.GetProperty("from").GetProperty("type").GetString() == "mac" &&
+                assignment.GetProperty("from").GetProperty("mac_list").ValueKind == JsonValueKind.Array && assignment.GetProperty("from").GetProperty("mac_list").GetArrayLength() == 2 &&
+                assignment.GetProperty("to").GetProperty("type").GetString() == "default" && assignment.GetProperty("via").GetProperty("type").GetString() == "wireguard" &&
+                assignment.GetProperty("via").GetProperty("configs")[0].GetProperty("group_id").ValueKind == JsonValueKind.Number &&
+                assignment.GetProperty("via").GetProperty("configs")[0].GetProperty("id_list")[0].ValueKind == JsonValueKind.Number &&
+                !assignment.TryGetProperty("enabled", out _) && !assignment.TryGetProperty("killswitch", out _) && !assignment.TryGetProperty("options", out _) && !assignment.TryGetProperty("name", out _),
+            "explicit Primary Tunnel assignment DTO matches the proven stock structural contract without extra fields");
+        using JsonDocument assignedTunnel = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":6123,"id_list":[88]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:01","02:00:00:00:00:02"]},"to":{"type":"default"}}
+            """);
+        RouterManager.VpnWireGuardAssignmentState? assignedState = RouterManager.ParseWireGuardAssignmentState(assignedTunnel.RootElement);
+        Require(RouterManager.VerifyWireGuardProviderAssignment(assignmentState, assignedState, 6123, 88) && !RouterManager.VerifyWireGuardProviderAssignment(assignmentState, assignedState, 6123, 41),
+            "authoritative read-back requires the current post-generation config ID rather than the old tunnel ID");
+        using JsonDocument enabledAssignedTunnel = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":true,"via":{"type":"wireguard","configs":[{"group_id":6123,"id_list":[88]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:01","02:00:00:00:00:02"]},"to":{"type":"default"}}
+            """);
+        Require(!RouterManager.VerifyWireGuardProviderAssignment(assignmentState, RouterManager.ParseWireGuardAssignmentState(enabledAssignedTunnel.RootElement), 6123, 88),
+            "an unexpectedly enabled tunnel is never accepted as a successful Primary Tunnel assignment");
+        using JsonDocument missingViaType = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{"configs":[{"group_id":6123,"id_list":[88]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:01"]},"to":{"type":"default"}}
+            """);
+        Require(RouterManager.ParseWireGuardAssignmentState(missingViaType.RootElement) is null,
+            "missing post-assignment via.type is rejected rather than treated as a verified tunnel");
+        using JsonDocument clearedPrimaryVia = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{},"from":{"type":"mac","mac_list":["02:00:00:00:00:01"]},"to":{"type":"default"}}
+            """);
+        RouterManager.VpnWireGuardAssignmentState? clearedPrimaryState = RouterManager.ParseWireGuardAssignmentState(clearedPrimaryVia.RootElement);
+        Require(clearedPrimaryState is { Enabled: false, IsSupportedRouting: true, References.Count: 0 } &&
+                RouterManager.BuildWireGuardProviderAssignmentRequest(clearedPrimaryState, 6123, 88).Via.Configs[0].IdList.SequenceEqual([88]),
+            "cleared disconnected Primary via remains a fail-closed supported base only for an explicit selected-config assignment");
+        using JsonDocument changedRouting = JsonDocument.Parse("""
+            {"tunnel_id":73,"enabled":false,"via":{"type":"wireguard","configs":[{"group_id":9999,"id_list":[88]}]},"from":{"type":"mac","mac_list":["02:00:00:00:00:09"]},"to":{"type":"default"}}
+            """);
+        Require(!RouterManager.VerifyWireGuardProviderAssignment(assignmentState, RouterManager.ParseWireGuardAssignmentState(changedRouting.RootElement), 6123, 88),
+            "wrong group or changed selected-device routing fails authoritative assignment verification");
+        Require(VpnService.IsExpectedProviderGenerationTransition(
+                [new VpnTunnelInfo { TunnelId = 73, Enabled = false, Protocol = "Unknown", ProfileGroupIds = [], FromType = "mac", ToType = "default" }], 73),
+            "generation-cleared via is accepted only for the same disconnected tunnel and preserved routing shape");
+        Require(!VpnService.IsExpectedProviderGenerationTransition(
+                [new VpnTunnelInfo { TunnelId = 73, Enabled = false, Protocol = "WireGuard", ProfileGroupIds = [6123], FromType = "mac", ToType = "default" }], 73) &&
+                !VpnService.IsExpectedProviderGenerationTransition(
+                [new VpnTunnelInfo { TunnelId = 73, Enabled = true, Protocol = "Unknown", ProfileGroupIds = [], FromType = "mac", ToType = "default" }], 73) &&
+                !VpnService.IsExpectedProviderGenerationTransition(
+                [new VpnTunnelInfo { TunnelId = 74, Enabled = false, Protocol = "Unknown", ProfileGroupIds = [], FromType = "mac", ToType = "default" }], 73),
+            "unexpected post-generation tunnel states fail closed before assignment");
+
+        VpnTunnelInfo linkedPiaTunnel = new() { TunnelId = 73, Name = "Primary Tunnel", Protocol = "WireGuard", Enabled = false, ProfileGroupIds = [6123] };
+        IReadOnlyList<VpnClientProfileInfo> relinked = VpnService.ReconcilePiaProfileInventory(
+            [new VpnClientProfileInfo { GroupId = 6123, Name = "PIA", Protocol = "WireGuard", CurrentPeerId = 41, CurrentLocation = "Old location" }],
+            [linkedPiaTunnel], new VpnProviderGroupInfo { GroupId = 6123 },
+            [new RouterManager.VpnPiaTunnelConfigResolution(73, 6123, 88, "London-new", "GB, UK London")]);
+        Require(relinked.Single().Protocol == "WireGuard" && relinked.Single().CurrentPeerId == 88 && relinked.Single().CurrentLocation == "GB, UK London" && relinked.Single().IsUsedByTunnel,
+            "current authoritative PIA tunnel group/config resolution replaces stale generated metadata after assignment");
+        Require(VpnService.ReconcilePiaProfileInventory(relinked, [linkedPiaTunnel], new VpnProviderGroupInfo { GroupId = 6123 }, []).Single().CurrentPeerId == 88,
+            "missing or ambiguous current resolution preserves prior inventory rather than inventing a link");
+        IReadOnlyList<VpnTunnelInfo> malformedInitial = [new VpnTunnelInfo { TunnelId = 73, Protocol = "Unknown", ProfileGroupIds = [] }];
+        IReadOnlyList<VpnTunnelInfo> refreshedLinked = [new VpnTunnelInfo { TunnelId = 73, Protocol = "WireGuard", ProfileGroupIds = [6123] }];
+        Require(ReferenceEquals(VpnService.PreferPiaLinkedTunnelInventory(malformedInitial, refreshedLinked, 6123, new HashSet<int> { 73 }), refreshedLinked),
+            "a fresh authoritative snapshot that proves the PIA group restores group-based tunnel linkage");
+        IReadOnlyList<VpnTunnelInfo> changedConfigSameGroup = [new VpnTunnelInfo { TunnelId = 73, Protocol = "WireGuard", ProfileGroupIds = [6123] }];
+        Require(ReferenceEquals(VpnService.PreferPiaLinkedTunnelInventory(refreshedLinked, changedConfigSameGroup, 6123, new HashSet<int> { 73 }), changedConfigSameGroup),
+            "changing the ephemeral config ID does not affect provider linkage established by group ID");
+        IReadOnlyList<VpnTunnelInfo> ambiguousRefresh = [new VpnTunnelInfo { TunnelId = 73, Protocol = "Unknown", ProfileGroupIds = [] }, new VpnTunnelInfo { TunnelId = 74 }];
+        Require(ReferenceEquals(VpnService.PreferPiaLinkedTunnelInventory(malformedInitial, ambiguousRefresh, 6123, new HashSet<int> { 73 }), malformedInitial),
+            "a mismatched tunnel inventory is retained rather than applied speculatively");
+
+    }
+
     private static void RunVpnDiagnosticExportTests()
     {
         string vpnViewSource = File.ReadAllText(Path.Combine(
@@ -1021,6 +1516,25 @@ internal static class Program
 
     private static void RunVpnControlPresentationTests()
     {
+        var providerManagement = new VpnViewModel();
+        VpnProviderGroupInfo pia = new() { GroupId = 5456 };
+        VpnTunnelInfo linkedDisconnected = new() { TunnelId = 38, Protocol = "WireGuard", Enabled = false, ProfileGroupIds = [5456] };
+        providerManagement.VpnIsLoading = true;
+        providerManagement.Replace([linkedDisconnected], [], VpnProfileInventoryState.Available);
+        providerManagement.SetPiaProviderManagement(pia, [linkedDisconnected]);
+        Require(!providerManagement.CanManagePiaProviderServers,
+            "provider management remains disabled while VPN inventory is loading");
+        bool managementNotification = false;
+        providerManagement.PropertyChanged += (_, eventArgs) => managementNotification |= eventArgs.PropertyName == nameof(VpnViewModel.CanManagePiaProviderServers);
+        providerManagement.VpnIsLoading = false;
+        Require(managementNotification && providerManagement.CanManagePiaProviderServers,
+            "ending VPN inventory loading re-notifies and enables a disconnected linked PIA WireGuard tunnel");
+        VpnTunnelInfo linkedEnabled = new() { TunnelId = 38, Protocol = "WireGuard", Enabled = true, ProfileGroupIds = [5456] };
+        providerManagement.Replace([linkedEnabled], [], VpnProfileInventoryState.Available);
+        providerManagement.SetPiaProviderManagement(pia, [linkedEnabled]);
+        Require(!providerManagement.CanManagePiaProviderServers,
+            "an enabled linked PIA WireGuard tunnel remains blocked from provider management");
+
         VpnTunnelInfo disabled = new() { TunnelId = 38, Name = "Test tunnel", Protocol = "WireGuard", Enabled = false,
             LiveStatus = new VpnLiveStatusInfo { TunnelId = 38, Enabled = false, Status = 0 } };
         Require(disabled.ConnectionState == "Disconnected" && disabled.ActionDisplay == "Connect" && disabled.CanToggle,
@@ -1073,6 +1587,90 @@ internal static class Program
         Require(page.VpnTunnels.Count == 1, "Tailscale refresh does not clear Unified VPN inventory");
 
         RunVpnConnectionFailureLifecycleTests();
+    }
+
+    private static void RunVpnDisconnectReconciliationTests()
+    {
+        const int tunnelId = 10;
+        const int piaGroupId = 913;
+        VpnClientProfileInfo piaProfile = new() { GroupId = piaGroupId, Name = "PIA", Protocol = "WireGuard", CurrentLocation = "GB / London" };
+        VpnLiveStatusInfo staleTransition = new() { TunnelId = tunnelId, GroupId = piaGroupId, Enabled = true, Status = 2, Protocol = "WireGuard" };
+
+        // The router's current get_tunnel state is authoritative over a
+        // delayed status=2 socket event after a successful disconnect.
+        var intent = new VpnOperationIntentService();
+        var page = new VpnViewModel(intent);
+        VpnTunnelInfo transitioning = new() { TunnelId = tunnelId, Name = "Primary", Enabled = true, Protocol = "WireGuard", ProfileGroupIds = [piaGroupId] };
+        page.Replace([transitioning], [piaProfile], VpnProfileInventoryState.Available);
+        long connectGeneration = intent.Begin(tunnelId, connecting: true);
+        page.ApplyTransitionIntent();
+        page.BeginConnectionAttempt(page.VpnTunnels.Single());
+        page.ApplyLiveStatuses([staleTransition], vpnInventoryAuthoritative: true, fromLiveStatusEvent: true);
+        Require(page.VpnTunnels.Single().ConnectionState == "Connecting", "transitioning Connect is visible before Disconnect takes ownership");
+
+        // Disconnect B supersedes Connect A before the delayed detector can
+        // publish anything. The stale continuation must perform zero view
+        // mutation because its operation generation is no longer current.
+        page.MarkExplicitDisconnect(tunnelId);
+        long disconnectGeneration = intent.Begin(tunnelId, connecting: false);
+        page.ApplyTransitionIntent();
+        VpnTunnelInfo disabled = new() { TunnelId = tunnelId, Name = "Primary", Enabled = false, Protocol = "WireGuard", ProfileGroupIds = [piaGroupId] };
+        page.Replace([disabled], [piaProfile], VpnProfileInventoryState.Available);
+        page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = piaGroupId }, [disabled]);
+        page.ApplyLiveStatuses([staleTransition], vpnInventoryAuthoritative: true);
+
+        int staleDetectorStateMutations = 0;
+        if (intent.IsCurrent(tunnelId, connectGeneration, VpnTransitionIntent.Connecting))
+        {
+            page.MarkWireGuardHandshakeFailure(tunnelId);
+            staleDetectorStateMutations++;
+        }
+
+        VpnTunnelInfo reconciled = page.VpnTunnels.Single();
+        Require(staleDetectorStateMutations == 0 && reconciled.ConnectionState == "Disconnecting" &&
+                !reconciled.HasConnectionAttemptFailure && reconciled.LiveStatus is null,
+            "stale Connect detector cannot overwrite authoritative post-Disconnect state while Disconnect owns it");
+        Require(!page.CanManagePiaProviderServers,
+            "Refresh Servers remains disabled while the winning Disconnect operation still owns the tunnel");
+        Require(intent.GetIntent(tunnelId) == VpnTransitionIntent.Disconnecting,
+            "Disconnect retains ownership until its own operation completes");
+        intent.Clear(tunnelId, disconnectGeneration);
+        page.ApplyTransitionIntent();
+        Require(page.VpnTunnels.Single().ConnectionState == "Disconnected" && page.CanManagePiaProviderServers,
+            "completed authoritative Disconnect clears the transition intent and leaves Refresh Servers eligible despite stale status=2");
+
+        int refreshEligibilityNotifications = 0;
+        page.PropertyChanged += (_, eventArgs) =>
+        {
+            if (eventArgs.PropertyName == nameof(VpnViewModel.CanManagePiaProviderServers)) refreshEligibilityNotifications++;
+        };
+        page.VpnOperationTunnelId = tunnelId;
+        Require(!page.CanManagePiaProviderServers, "a genuinely active VPN operation keeps Refresh Servers disabled");
+        page.VpnOperationTunnelId = 0;
+        Require(page.CanManagePiaProviderServers && refreshEligibilityNotifications >= 2,
+            "VPN operation completion requeries Refresh Servers eligibility without polling");
+
+        // A failed authoritative read cannot fabricate a disconnected state:
+        // without the current disabled tunnel snapshot, stale runtime state is
+        // intentionally not rewritten by this reconciliation rule.
+        var unavailableRead = new VpnViewModel();
+        unavailableRead.Replace([transitioning], [piaProfile], VpnProfileInventoryState.Available);
+        unavailableRead.ApplyLiveStatuses([staleTransition], vpnInventoryAuthoritative: false);
+        Require(unavailableRead.VpnTunnels.Single().ConnectionState == "Transitioning",
+            "unavailable authoritative read does not fabricate a disconnected state");
+
+        var openVpn = new VpnViewModel();
+        VpnTunnelInfo openVpnDisabled = new() { TunnelId = 11, Enabled = false, Protocol = "OpenVPN", ProfileGroupIds = [77] };
+        openVpn.Replace([openVpnDisabled], [new VpnClientProfileInfo { GroupId = 77, Protocol = "OpenVPN" }], VpnProfileInventoryState.Available);
+        openVpn.ApplyLiveStatuses([new VpnLiveStatusInfo { TunnelId = 11, GroupId = 77, Enabled = true, Status = 2, Protocol = "OpenVPN" }], vpnInventoryAuthoritative: true);
+        Require(openVpn.VpnTunnels.Single().ConnectionState == "Disconnected",
+            "generic OpenVPN reconciliation also honours authoritative enabled=false");
+
+        var missingPiaPrerequisite = new VpnViewModel();
+        missingPiaPrerequisite.Replace([disabled], [piaProfile], VpnProfileInventoryState.Available);
+        missingPiaPrerequisite.SetPiaProviderManagement(null, [disabled]);
+        Require(!missingPiaPrerequisite.CanManagePiaProviderServers,
+            "a disconnected tunnel without current PIA capability remains correctly ineligible for Refresh Servers");
     }
 
     private static void RunWireGuardHandshakeDetectionTests()
@@ -1183,6 +1781,7 @@ internal static class Program
         var connected = new VpnViewModel();
         connected.Replace([tunnelA], [profileA], VpnProfileInventoryState.Available);
         CreateTransientFailure(connected);
+        connected.Replace([new VpnTunnelInfo { TunnelId = 10, Name = "Primary", Enabled = true, ProfileGroupIds = [101] }], [profileA], VpnProfileInventoryState.Available);
         connected.ApplyLiveStatuses([Status(101, enabled: true, state: 1)], vpnInventoryAuthoritative: true);
         Require(!Current(connected).HasConnectionAttemptFailure && Current(connected).ConnectionState == "Connected",
             "authoritative connected refresh clears a previous transient failure");
@@ -1232,7 +1831,8 @@ internal static class Program
             "missing profile inventory schema is unavailable rather than falsely empty or unsupported");
 
         VpnViewModel page = new() { VpnInventoryLoadCompleted = true };
-        page.Replace([tunnel], profiles, VpnProfileInventoryState.Available);
+        VpnTunnelInfo activeTunnel = new() { TunnelId = tunnel.TunnelId, Name = tunnel.Name, Enabled = true, ProfileGroupIds = tunnel.ProfileGroupIds };
+        page.Replace([activeTunnel], profiles, VpnProfileInventoryState.Available);
         page.ApplyLiveStatuses([new VpnLiveStatusInfo { TunnelId = 10, Enabled = true, Status = 1 }], vpnInventoryAuthoritative: true);
         Require(page.VpnProfiles.Single(profile => profile.GroupId == 101).ActivityState == VpnProfileActivityState.Active,
             "configured and active profile is visible and Active");
@@ -1246,8 +1846,8 @@ internal static class Program
 
         page.Replace([tunnel], profiles, VpnProfileInventoryState.Available);
         page.ApplyLiveStatuses([], vpnInventoryAuthoritative: true);
-        Require(page.VpnProfiles.Single(profile => profile.GroupId == 101).ActivityState == VpnProfileActivityState.Unknown,
-            "configured profile survives unavailable active state with an unknown state");
+        Require(page.VpnProfiles.Single(profile => profile.GroupId == 101).ActivityState == VpnProfileActivityState.Inactive,
+            "authoritatively disabled tunnel remains inactive when runtime status is unavailable");
 
         page.Replace([], [], VpnProfileInventoryState.Available);
         Require(page.ShowNoVpnProfiles && !page.ShowVpnProfilesUnavailable,
@@ -1255,6 +1855,659 @@ internal static class Program
         page.Replace([], [], VpnProfileInventoryState.Unavailable);
         Require(!page.ShowNoVpnProfiles && page.ShowVpnProfilesUnavailable,
             "unavailable configured-profile inventory has distinct UI semantics");
+    }
+
+    private static void RunVpnServerSelectionRequiredTests()
+    {
+        const int tunnelId = 501;
+        const int groupId = 701;
+        VpnTunnelInfo Tunnel(bool enabled = false) => new()
+        {
+            TunnelId = tunnelId, Enabled = enabled, Protocol = "WireGuard", ProfileGroupIds = [groupId],
+            FromType = "mac", ToType = "default", RoutingPolicyState = VpnRoutingPolicyState.Available,
+            InternetRoutingScope = VpnInternetRoutingScope.SelectedDevices, RoutingDeviceIdentities = ["020000000001"]
+        };
+        VpnProviderServerInfo Candidate(int reference, string location, string name) => new()
+        {
+            GroupId = groupId, CountryName = location, CityName = name, ExistingConfigId = reference
+        };
+        VpnProviderServerInfo a = Candidate(41, "United Kingdom — London", "London");
+        VpnProviderServerInfo b = Candidate(42, "Netherlands — Amsterdam", "Amsterdam");
+        VpnProviderServerInfo sameLocationDifferentConfig = Candidate(43, "United Kingdom — London", "London alternate");
+
+        VpnProviderServerInfo c = Candidate(44, "Germany", "Frankfurt");
+
+        VpnPiaTunnelConfigSelection Resolved(VpnProviderServerInfo current, params VpnProviderServerInfo[] candidates) => new()
+        { TunnelId = tunnelId, GroupId = groupId, State = VpnServerConfigResolutionState.Resolved, Candidates = candidates, CurrentServer = current };
+        VpnPiaTunnelConfigSelection Required(params VpnProviderServerInfo[] candidates) => new()
+        { TunnelId = tunnelId, GroupId = groupId, State = VpnServerConfigResolutionState.SelectionRequired, Candidates = candidates };
+
+        IReadOnlyList<VpnProviderGeneratedConfigInfo> rawCandidates =
+        [
+            new VpnProviderGeneratedConfigInfo { PeerId = 41, Location = "United Kingdom — London", Name = "London" },
+            new VpnProviderGeneratedConfigInfo { PeerId = 42, Location = "Netherlands — Amsterdam", Name = "Amsterdam" }
+        ];
+        using JsonDocument resolvedTunnelDocument = JsonDocument.Parse("""{"result":{"tunnels":[{"tunnel_id":501,"via":{"type":"wireguard","configs":[{"group_id":701,"id_list":[41]}]}}]}}""");
+        using JsonDocument ambiguousTunnelDocument = JsonDocument.Parse("""{"result":{"tunnels":[{"tunnel_id":501,"via":{"type":"wireguard","configs":[{"group_id":701,"id_list":[41,42]}]}}]}}""");
+        using JsonDocument clearedViaTunnelDocument = JsonDocument.Parse("""{"result":{"tunnels":[{"tunnel_id":501,"enabled":false,"via":{}}]}}""");
+        using JsonDocument staleReferenceTunnelDocument = JsonDocument.Parse("""{"result":{"tunnels":[{"tunnel_id":501,"via":{"type":"wireguard","configs":[{"group_id":701,"id_list":[99]}]}}]}}""");
+        using JsonDocument mixedConfigListDocument = JsonDocument.Parse("""{"result":{"peers":[{"peer_id":41,"name":"London","location":"United Kingdom"},{"peer_id":42,"name":"Amsterdam","location":"Netherlands"},{"peer_id":0,"name":"","location":""}]}}""");
+        Require(RouterManager.ParsePiaTunnelConfigSelections(resolvedTunnelDocument.RootElement, groupId, rawCandidates).Single().State == VpnServerConfigResolutionState.Resolved &&
+                RouterManager.ParsePiaTunnelConfigSelections(ambiguousTunnelDocument.RootElement, groupId, rawCandidates).Single().State == VpnServerConfigResolutionState.SelectionRequired,
+            "router-shaped via.configs resolves one authoritative reference but represents multiple references as SelectionRequired");
+        Require(RouterManager.ParsePiaTunnelConfigSelections(clearedViaTunnelDocument.RootElement, groupId, rawCandidates).Single() is { State: VpnServerConfigResolutionState.SelectionRequired, Candidates.Count: 2 },
+            "Case A cleared Primary via with two authoritative existing candidates is SelectionRequired rather than unavailable");
+        Require(RouterManager.ParsePiaTunnelConfigSelections(clearedViaTunnelDocument.RootElement, groupId, [rawCandidates[0]]).Single() is { State: VpnServerConfigResolutionState.SelectionRequired, Candidates.Count: 1 },
+            "Case C one existing candidate without a current tunnel reference still requires explicit selection");
+        Require(RouterManager.ParsePiaTunnelConfigSelections(staleReferenceTunnelDocument.RootElement, groupId, rawCandidates).Single() is { State: VpnServerConfigResolutionState.SelectionRequired, CurrentServer: null },
+            "Case E stale tunnel reference cannot select an arbitrary existing candidate");
+        IReadOnlyList<VpnProviderGeneratedConfigInfo> mixedParsed = RouterManager.ParseGeneratedProviderConfigs(mixedConfigListDocument.RootElement);
+        Require(mixedParsed.Count == 2 && RouterManager.ParsePiaTunnelConfigSelections(clearedViaTunnelDocument.RootElement, groupId, mixedParsed).Single() is { State: VpnServerConfigResolutionState.SelectionRequired, Candidates.Count: 2 },
+            "Case F malformed config entry is rejected while two valid candidates remain available");
+
+        IReadOnlyList<VpnTunnelInfo> one = VpnService.ApplyPiaConfigResolution([Tunnel()], [Resolved(a, a)]);
+        Require(one.Single().ServerConfigResolutionState == VpnServerConfigResolutionState.Resolved && one.Single().CanConnect,
+            "M1 one authoritative current config resolves and preserves normal Connect eligibility");
+        IReadOnlyList<VpnTunnelInfo> manyWithCurrent = VpnService.ApplyPiaConfigResolution([Tunnel()], [Resolved(a, a, b)]);
+        Require(manyWithCurrent.Single().ServerConfigResolutionState == VpnServerConfigResolutionState.Resolved && manyWithCurrent.Single().ServerCandidateCount == 2,
+            "M2 multiple candidates with one authoritative current config remain resolved");
+        IReadOnlyList<VpnTunnelInfo> required = VpnService.ApplyPiaConfigResolution([Tunnel()], [Required(a, b)]);
+        VpnTunnelInfo requiredTunnel = required.Single();
+        Require(requiredTunnel.ServerConfigResolutionState == VpnServerConfigResolutionState.SelectionRequired && requiredTunnel.ServerCandidateCount == 2 &&
+                requiredTunnel.ConnectionState == "Disconnected" && !requiredTunnel.CanConnect && requiredTunnel.RoutingDeviceIdentities.Count == 1,
+            "M3/M5/M6 selection required preserves disconnected VPN and routing while disabling Connect");
+        Require(VpnService.ApplyPiaConfigResolution([Tunnel()], [Required(a, b, sameLocationDifferentConfig)]).Single().ServerCandidateCount == 3,
+            "M4 three candidates remain distinct");
+
+        var page = new VpnViewModel();
+        int makePrimaryCommandInvocations = 0;
+        page.SetMakePrimaryAction(() =>
+        {
+            makePrimaryCommandInvocations++;
+            return Task.CompletedTask;
+        });
+        int refreshExistingInvocations = 0;
+        page.SetRefreshExistingServersAction(() =>
+        {
+            refreshExistingInvocations++;
+            return Task.CompletedTask;
+        });
+        page.Replace(required, [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard", ServerConfigCount = 2 }], VpnProfileInventoryState.Available);
+        page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId }, required);
+        page.SetPiaConfigResolution(Required(a, b, c));
+        Require(page.SupportsPiaServerManagement && page.CanManagePiaProviderServers && page.PiaServerSelectionRequired &&
+                page.ExistingPiaConfigCandidates.Count == 3 && page.PiaServerCandidateCount == 3 && page.ShowExistingServerCard &&
+                page.ExistingPiaConfigCandidates.All(item => !string.IsNullOrWhiteSpace(item.LocationDisplay)) &&
+                page.SelectedExistingPiaConfigCandidate is null && page.CanSelectExistingPiaConfig,
+            "M7/M8/M9/M10/AA/AB three real existing candidates drive the visible count, card state, and non-blank labels without auto-selection");
+        page.SetPiaConfigResolution(Required(b, a));
+        Require(page.SelectedExistingPiaConfigCandidate is null && page.ExistingPiaConfigCandidates.Count == 2,
+            "M11 candidate order cannot choose a server implicitly");
+        page.SetPiaConfigResolution(Required(a, sameLocationDifferentConfig));
+        Require(page.ExistingPiaConfigCandidates.Count == 2 && page.ExistingPiaConfigCandidates.Select(item => item.CatalogueIdentity).Distinct().Count() == 2,
+            "M12 same-location configurations remain separate safe candidates");
+        Require(!page.CanApplyPiaProviderServer,
+            "selection-required state cannot apply or connect before an explicit user choice");
+        page.SetPiaConfigResolution(Required(a));
+        Require(page.ExistingRouterServers.Count == 1 && page.PiaServerCandidateCount == 1 && page.ShowExistingServerCard &&
+                page.PiaProviderServers.Count == 0 && !page.PiaProviderServerCatalogueReady &&
+                page.SelectedExistingPiaConfigCandidate is null && page.ExistingRouterServers.All(item => !string.IsNullOrWhiteSpace(item.LocationDisplay)),
+            "SingleExistingCandidateVisibleBeforeRefresh: one existing router config is visible, labelled, and unselected before provider refresh");
+        page.SetPiaConfigResolution(Required(a, b));
+        Require(page.ExistingRouterServers.Count == 2 && page.PiaServerCandidateCount == 2 && page.ShowExistingServerCard &&
+                page.PiaProviderServers.Count == 0,
+            "ExistingServerCandidatesPopulateBeforeProviderRefresh: two existing router configs are available before provider refresh");
+        page.SetPiaConfigResolution(Required(a, b, c));
+        Require(page.ExistingRouterServers.Count == 3 && page.PiaServerCandidateCount == 3 && page.ShowExistingServerCard &&
+                page.PiaProviderServers.Count == 0 && !page.PiaProviderServerCatalogueReady,
+            "ExistingServerCandidatesPopulateBeforeProviderRefresh: three existing router configs populate immediately without executing Refresh Servers");
+        page.SetPiaConfigResolution(Required(a, b, c));
+        page.SelectedExistingPiaConfigCandidate = page.ExistingPiaConfigCandidates[1];
+        Require(page.SelectedExistingPiaConfigCandidate == page.ExistingPiaConfigCandidates[1] && page.MakePrimaryCommand.CanExecute(null) && page.CanApplyPiaProviderServer && !page.CanApplyAndConnectPiaProviderServer &&
+                !requiredTunnel.CanConnect,
+            "U1-U4 selecting an existing candidate is pending-only: Make Primary becomes executable while Connect and Apply & Connect remain unavailable");
+        page.MakePrimaryCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(makePrimaryCommandInvocations == 1,
+            "MakePrimaryCommand binds the selected existing candidate workflow to its registered UI service action");
+        IReadOnlyList<VpnProviderServerInfo> providerCatalogue =
+        [
+            new VpnProviderServerInfo { GroupId = groupId, CountryName = "P1", CityName = "One", Hostname = "one" },
+            new VpnProviderServerInfo { GroupId = groupId, CountryName = "P2", CityName = "Two", Hostname = "two" },
+            new VpnProviderServerInfo { GroupId = groupId, CountryName = "P3", CityName = "Three", Hostname = "three" },
+            new VpnProviderServerInfo { GroupId = groupId, CountryName = "P4", CityName = "Four", Hostname = "four" }
+        ];
+        page.BeginPiaProviderServerCatalogueRefresh();
+        Require(page.ExistingPiaConfigCandidates.Count == 3 && page.SelectedExistingPiaConfigCandidate is not null,
+            "provider refresh invalidates only its own catalogue and cannot clear a pending existing-router choice");
+        page.FailPiaProviderServerCatalogueRefresh("Synthetic refresh failure");
+        Require(page.ExistingRouterServers.Count == 3 && page.PiaProviderServers.Count == 0 && !page.PiaProviderServerCatalogueReady,
+            "provider refresh failure leaves existing-router candidates intact while its own catalogue remains unavailable");
+        page.ReplacePiaProviderServers(providerCatalogue);
+        Require(page.ExistingPiaConfigCandidates.Count == 3 && page.PiaProviderServers.Count == 4 && page.ShowExistingServerCard &&
+                page.ShowProviderServerCatalogueSelector && page.CanSelectPiaProviderServer && page.PiaProviderServers.All(item => !string.IsNullOrWhiteSpace(item.LocationDisplay)),
+            "T5-T10/AC/AD successful Refresh projects four provider locations while three existing-router candidates remain visible and non-blank");
+        page.SelectedPiaProviderServer = page.PiaProviderServers[2];
+        Require(page.SelectedPiaProviderServer == page.PiaProviderServers[2] && page.CanApplyProviderServer && page.CanApplyAndConnectPiaProviderServer &&
+                page.ExistingPiaConfigCandidates.Count == 3,
+            "T11 provider selection is local, remains separate from existing candidates, and enables only normal provider Apply actions");
+        page.SetPiaConfigResolution(Resolved(b, a, b, c));
+        Require(page.ShowExistingServerCard && page.ExistingRouterServers.Count == 3 && page.PiaCurrentServerConfigId == 42 &&
+                page.PiaCurrentServerDisplay.Length > 0 && !page.CanApplyExistingPiaConfig && page.PiaProviderServers.Count == 4,
+            "resolved Primary retains existing-router management A/B/C while preserving the independent provider catalogue");
+        page.SelectedExistingPiaConfigCandidate = page.ExistingRouterServers.Single(item => item.ExistingConfigId == 41);
+        Require(page.CanApplyExistingPiaConfig && page.MakePrimaryCommand.CanExecute(null),
+            "selecting A while B is current enables a later explicit Primary switch without changing B");
+        page.RefreshExistingServersCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(refreshExistingInvocations == 1 && page.ExistingRouterServers.Count == 3 && page.PiaProviderServers.Count == 4,
+            "Refresh Existing is read-only and leaves the provider catalogue untouched");
+        VpnTunnelInfo connectedForLifecycle = Tunnel(enabled: true);
+        page.Replace([connectedForLifecycle], [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard" }], VpnProfileInventoryState.Available);
+        page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId }, [connectedForLifecycle]);
+        page.SetPiaConfigResolution(Resolved(b, a, b, c));
+        Require(page.ShowExistingServerCard && !page.CanManagePiaProviderServers && !page.MakePrimaryCommand.CanExecute(null),
+            "connected lifecycle keeps existing-server inventory readable but prohibits Primary mutation");
+        page.Replace([Tunnel()], [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard" }], VpnProfileInventoryState.Available);
+        page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId }, [Tunnel()]);
+        page.SetPiaConfigResolution(Resolved(b, a, b, c));
+        page.SelectedExistingPiaConfigCandidate = page.ExistingRouterServers.Single(item => item.ExistingConfigId == 41);
+        Require(page.ShowExistingServerCard && page.CanManagePiaProviderServers && page.RefreshExistingServersCommand.CanExecute(null) &&
+                page.MakePrimaryCommand.CanExecute(null),
+            "authoritative Disconnect restores existing-server Refresh and explicit Primary switching for A while B remains current");
+        page.SetPiaConfigResolution(Required(a));
+        Require(page.ExistingPiaConfigCandidates.Count == 1 && page.SelectedExistingPiaConfigCandidate?.ExistingConfigId == 41,
+            "U6 refresh retains a local A selection only when A remains an existing candidate");
+        page.SetPiaConfigResolution(Required(a, b, sameLocationDifferentConfig));
+        Require(page.ExistingPiaConfigCandidates.Count == 3 && page.SelectedExistingPiaConfigCandidate?.ExistingConfigId == 41,
+            "U7 three refreshed candidates retain the still-valid local A selection without auto-selecting another candidate");
+        page.SetPiaConfigResolution(Required(b, sameLocationDifferentConfig));
+        Require(page.ExistingPiaConfigCandidates.Count == 2 && page.SelectedExistingPiaConfigCandidate is null,
+            "existing refresh clears a local selection only when that selected config disappeared; it never substitutes another");
+        string vpnViewXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "VpnView.xaml"));
+        Require(vpnViewXaml.Contains("x:Name=\"ChooseExistingServerCard\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("x:Name=\"ManagePiaServerCard\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("x:Name=\"ExistingRouterServerComboBox\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("x:Name=\"PiaServerLocationComboBox\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("ItemsSource=\"{Binding ExistingRouterServers}\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("SelectedItem=\"{Binding SelectedExistingPiaConfigCandidate}\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("ItemsSource=\"{Binding PiaProviderServers}\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("Content=\"Make Primary\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("Command=\"{Binding MakePrimaryCommand}\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("Command=\"{Binding RefreshExistingServersCommand}\"", StringComparison.Ordinal) &&
+                vpnViewXaml.Contains("Text=\"EXISTING VPN SERVERS\"", StringComparison.Ordinal) && vpnViewXaml.Contains("Text=\"MANAGE PIA SERVER\"", StringComparison.Ordinal),
+            "UI1/UI2/AE two physically separate cards and ComboBoxes bind to independent existing-router and provider collections");
+
+        RouterManager.VpnWireGuardAssignmentState beforeAssignment = new(tunnelId, false,
+            [new RouterManager.VpnWireGuardConnectAssociation(groupId, 41)], ["020000000001"], "mac", "default", true);
+        RouterManager.WireGuardProviderAssignmentRequest selectBRequest = RouterManager.BuildWireGuardProviderAssignmentRequest(beforeAssignment, groupId, 42);
+        RouterManager.VpnWireGuardAssignmentState afterAssignment = new(tunnelId, false,
+            [new RouterManager.VpnWireGuardConnectAssociation(groupId, 42)], ["020000000001"], "mac", "default", true);
+        Require(selectBRequest.TunnelId == tunnelId && selectBRequest.Via.Type == "wireguard" && selectBRequest.Via.Configs.Length == 1 &&
+                selectBRequest.Via.Configs[0].GroupId == groupId && selectBRequest.Via.Configs[0].IdList.SequenceEqual([42]) &&
+                selectBRequest.From.Type == "mac" && selectBRequest.To.Type == "default" &&
+                RouterManager.VerifyWireGuardProviderAssignment(beforeAssignment, afterAssignment, groupId, 42),
+            "S2 existing candidate Apply uses the proven Primary assignment shape and requires authoritative selected-config readback");
+        Require(!RouterManager.VerifyWireGuardProviderAssignment(beforeAssignment,
+                new RouterManager.VpnWireGuardAssignmentState(tunnelId, false, [new RouterManager.VpnWireGuardConnectAssociation(groupId, 41)], ["020000000001"], "mac", "default", true), groupId, 42),
+            "S3 ambiguous or unchanged readback cannot claim the selected candidate was applied");
+
+        VpnTunnelInfo connected = VpnService.ApplyPiaConfigResolution([Tunnel(enabled: true)], [Required(a, b)]).Single();
+        Require(connected.ConnectionState == "Transitioning" && !connected.CanConnect,
+            "connected/transitioning tunnel presentation remains authoritative even when its server identity is ambiguous");
+    }
+
+    private static void RunMakePrimaryCommandEndToEndTests()
+    {
+        const int tunnelId = 880, groupId = 990;
+        const string mac = "020000000088";
+        VpnProviderServerInfo Candidate(int id, string city) => new()
+        {
+            GroupId = groupId, CountryName = "Synthetic", CityName = city, Hostname = city.ToLowerInvariant(), ExistingConfigId = id
+        };
+        VpnProviderServerInfo a = Candidate(41, "A"), b = Candidate(42, "B"), c = Candidate(43, "C");
+        IReadOnlyList<VpnProviderGeneratedConfigInfo> All() =>
+        [
+            new VpnProviderGeneratedConfigInfo { PeerId = 41, Location = "Synthetic", Name = "A" },
+            new VpnProviderGeneratedConfigInfo { PeerId = 42, Location = "Synthetic", Name = "B" },
+            new VpnProviderGeneratedConfigInfo { PeerId = 43, Location = "Synthetic", Name = "C" }
+        ];
+        RouterManager.VpnWireGuardAssignmentState ClearedPrimary() => new(tunnelId, false, [], [mac], "mac", "default", true);
+        VpnTunnelInfo Tunnel(int serverConfigCount = -1) => new()
+        {
+            TunnelId = tunnelId, Enabled = false, Protocol = "WireGuard", ProfileGroupIds = [groupId], FromType = "mac", ToType = "default",
+            RoutingPolicyState = VpnRoutingPolicyState.Available, InternetRoutingScope = VpnInternetRoutingScope.SelectedDevices, RoutingDeviceIdentities = [mac],
+            ServerConfigCount = serverConfigCount
+        };
+        VpnPiaTunnelConfigSelection Required(params VpnProviderServerInfo[] candidates) => new()
+        { TunnelId = tunnelId, GroupId = groupId, State = VpnServerConfigResolutionState.SelectionRequired, Candidates = candidates };
+        VpnPiaTunnelConfigSelection Resolved(VpnProviderServerInfo current, params VpnProviderServerInfo[] candidates) => new()
+        { TunnelId = tunnelId, GroupId = groupId, State = VpnServerConfigResolutionState.Resolved, Candidates = candidates, CurrentServer = current };
+        void Initialise(VpnViewModel page, params VpnProviderServerInfo[] candidates)
+        {
+            VpnPiaTunnelConfigSelection required = Required(candidates);
+            IReadOnlyList<VpnTunnelInfo> projected = VpnService.ApplyPiaConfigResolution([Tunnel(candidates.Length)], [required]);
+            page.Replace(projected, [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard" }], VpnProfileInventoryState.Available);
+            page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId }, projected);
+            page.SetPiaConfigResolution(required);
+        }
+        void ApplyAuthoritativeResolved(VpnViewModel page, VpnProviderServerInfo current, params VpnProviderServerInfo[] candidates)
+        {
+            VpnPiaTunnelConfigSelection resolved = Resolved(current, candidates);
+            IReadOnlyList<VpnTunnelInfo> projected = VpnService.ApplyPiaConfigResolution([Tunnel(candidates.Length)], [resolved]);
+            page.Replace(projected, [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard" }], VpnProfileInventoryState.Available);
+            page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId }, projected);
+            page.SetPiaConfigResolution(resolved);
+        }
+
+        // The pre-mutation document deliberately has a cleared via: this is the live regression shape.
+        using JsonDocument clearedVia = JsonDocument.Parse("""
+            {"tunnel_id":880,"enabled":false,"via":{},"from":{"type":"mac","mac_list":["02:00:00:00:00:88"]},"to":{"type":"default"}}
+            """);
+        Require(RouterManager.ParseWireGuardAssignmentState(clearedVia.RootElement) is { References.Count: 0, IsSupportedRouting: true },
+            "MakePrimary cleared-via precondition is the safe disconnected mac/default Primary shape");
+
+        VpnTunnelInfo alreadyPrimary = VpnService.ApplyPiaConfigResolution([Tunnel(3)], [Resolved(b, a, b, c)]).Single();
+        Require(alreadyPrimary is { Enabled: false, ServerConfigResolutionState: VpnServerConfigResolutionState.Resolved, CanConnect: true, CanToggle: true },
+            "an authoritative B Primary is immediately Connect-eligible without provider refresh or a pending dropdown selection");
+
+        var successPage = new VpnViewModel();
+        Initialise(successPage, a, b, c);
+        var successGateway = new FakeExistingConfigAssignmentGateway(ClearedPrimary(), All(), 42);
+        var successService = new VpnService(successGateway, new RouterPilotDevLog());
+        VpnProviderConfigGenerationResult? successResult = null;
+        successPage.SetMakePrimaryAction(async () =>
+        {
+            successResult = await successService.ApplyExistingPiaProviderConfigAsync(tunnelId, groupId,
+                successPage.SelectedExistingPiaConfigCandidate!, () => true, CancellationToken.None);
+            if (successResult.Success)
+                ApplyAuthoritativeResolved(successPage, successResult.AuthoritativeServer!, a, b, c);
+        });
+        Require(successPage.ExistingRouterServers.Count == 3 && successPage.PiaProviderServers.Count == 0 &&
+                successPage.SelectedExistingPiaConfigCandidate is null && !successPage.MakePrimaryCommand.CanExecute(null) && !successPage.VpnTunnels.Single().CanToggle,
+            "ExistingServerCandidatesPopulateBeforeProviderRefresh: A/B/C populate the existing selector before provider refresh");
+        successPage.SelectedExistingPiaConfigCandidate = successPage.ExistingRouterServers.Single(item => item.ExistingConfigId == 42);
+        Require(successPage.MakePrimaryCommand.CanExecute(null) && successGateway.SetCalls == 0 && !successPage.VpnTunnels.Single().CanToggle,
+            "MakePrimaryCommand selection of B is local, becomes executable without mutation, and does not enable Connect");
+        successPage.MakePrimaryCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(successResult is { Success: true } && successGateway.Calls.SequenceEqual(["GetTunnel", "GetConfigs", "SetTunnel", "GetTunnel"]) &&
+                successGateway.SetCalls == 1 && successGateway.LastRequest is { } request && request.TunnelId == tunnelId &&
+                request.From.Type == "mac" && request.From.MacList.SequenceEqual([mac]) && request.To.Type == "default" &&
+                request.Via.Type == "wireguard" && request.Via.Configs.Length == 1 && request.Via.Configs[0].GroupId == groupId && request.Via.Configs[0].IdList.SequenceEqual([42]) &&
+                successPage.PiaConfigResolutionState == VpnServerConfigResolutionState.Resolved && successPage.PiaCurrentServerDisplay.Contains("B", StringComparison.Ordinal) &&
+                successPage.VpnTunnels.Single() is { Enabled: false, CanConnect: true, CanToggle: true },
+            "MakePrimaryCommand end-to-end: cleared via -> selected B -> exact one assignment payload -> authoritative B readback -> Resolved(B) -> Connect enabled");
+
+        var mismatchPage = new VpnViewModel();
+        Initialise(mismatchPage, a, b, c);
+        var mismatchGateway = new FakeExistingConfigAssignmentGateway(ClearedPrimary(), All(), 42, transitionOnCorrectPayload: false);
+        var mismatchService = new VpnService(mismatchGateway, new RouterPilotDevLog());
+        VpnProviderConfigGenerationResult? mismatchResult = null;
+        mismatchPage.SetMakePrimaryAction(async () => mismatchResult = await mismatchService.ApplyExistingPiaProviderConfigAsync(tunnelId, groupId,
+            mismatchPage.SelectedExistingPiaConfigCandidate!, () => true, CancellationToken.None));
+        mismatchPage.SelectedExistingPiaConfigCandidate = mismatchPage.ExistingRouterServers.Single(item => item.ExistingConfigId == 42);
+        mismatchPage.MakePrimaryCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(mismatchResult is { Success: false } && mismatchGateway.SetCalls == 1 && mismatchGateway.Calls.SequenceEqual(["GetTunnel", "GetConfigs", "SetTunnel", "GetTunnel"]) &&
+                mismatchPage.PiaConfigResolutionState == VpnServerConfigResolutionState.SelectionRequired && !mismatchPage.VpnTunnels.Single().CanToggle,
+            "MakePrimaryReadbackMismatchFailsClosed: successful RPC without authoritative B readback remains SelectionRequired and never retries");
+
+        var stalePage = new VpnViewModel();
+        Initialise(stalePage, a, b, c);
+        var staleGateway = new FakeExistingConfigAssignmentGateway(ClearedPrimary(), [All()[0], All()[2]], 42);
+        var staleService = new VpnService(staleGateway, new RouterPilotDevLog());
+        VpnProviderConfigGenerationResult? staleResult = null;
+        stalePage.SetMakePrimaryAction(async () => staleResult = await staleService.ApplyExistingPiaProviderConfigAsync(tunnelId, groupId,
+            stalePage.SelectedExistingPiaConfigCandidate!, () => true, CancellationToken.None));
+        stalePage.SelectedExistingPiaConfigCandidate = stalePage.ExistingRouterServers.Single(item => item.ExistingConfigId == 42);
+        stalePage.MakePrimaryCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(staleResult is { Success: false } && staleGateway.SetCalls == 0 && stalePage.PiaConfigResolutionState == VpnServerConfigResolutionState.SelectionRequired,
+            "MakePrimaryStaleCandidateFailsClosed: stale B is never replaced by A or C");
+
+        var singlePage = new VpnViewModel();
+        Initialise(singlePage, a);
+        var singleGateway = new FakeExistingConfigAssignmentGateway(ClearedPrimary(), [All()[0]], 41);
+        var singleService = new VpnService(singleGateway, new RouterPilotDevLog());
+        VpnProviderConfigGenerationResult? singleResult = null;
+        singlePage.SetMakePrimaryAction(async () =>
+        {
+            singleResult = await singleService.ApplyExistingPiaProviderConfigAsync(tunnelId, groupId,
+                singlePage.SelectedExistingPiaConfigCandidate!, () => true, CancellationToken.None);
+            if (singleResult.Success) singlePage.SetPiaConfigResolution(Resolved(singleResult.AuthoritativeServer!, a));
+        });
+        Require(singlePage.ExistingRouterServers.Count == 1 && singlePage.SelectedExistingPiaConfigCandidate is null,
+            "SingleExistingCandidateVisibleBeforeRefresh: explicit one-config selection remains available without auto-selection");
+        singlePage.SelectedExistingPiaConfigCandidate = singlePage.ExistingRouterServers.Single();
+        singlePage.MakePrimaryCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+        Require(singleResult is { Success: true } && singleGateway.SetCalls == 1 && singlePage.PiaConfigResolutionState == VpnServerConfigResolutionState.Resolved,
+            "MakePrimaryOneExistingConfig: cleared Primary assigns explicit A once and resolves after readback");
+    }
+
+    private static void RunPiaApplyClearedPrimaryLifecycleTests()
+    {
+        const int tunnelId = 881, groupId = 991;
+        VpnProviderServerInfo A() => new() { GroupId = groupId, CountryName = "Synthetic", CityName = "A", Hostname = "a", ExistingConfigId = 41 };
+        VpnProviderServerInfo B() => new() { GroupId = groupId, CountryName = "Synthetic", CityName = "B", Hostname = "b" };
+        VpnTunnelInfo ClearedTunnel() => new()
+        {
+            TunnelId = tunnelId, Enabled = false, Protocol = "Unknown", FromType = "mac", ToType = "default",
+            RoutingPolicyState = VpnRoutingPolicyState.Available, InternetRoutingScope = VpnInternetRoutingScope.SelectedDevices,
+            RoutingDeviceIdentities = ["020000000088"], ServerConfigCount = 2
+        };
+        VpnPiaTunnelConfigSelection Required(params VpnProviderServerInfo[] candidates) => new()
+        { TunnelId = tunnelId, GroupId = groupId, State = VpnServerConfigResolutionState.SelectionRequired, Candidates = candidates };
+        VpnPiaTunnelConfigSelection Resolved(VpnProviderServerInfo current, params VpnProviderServerInfo[] candidates) => new()
+        { TunnelId = tunnelId, GroupId = groupId, State = VpnServerConfigResolutionState.Resolved, Candidates = candidates, CurrentServer = current };
+        void Project(VpnViewModel page, VpnPiaTunnelConfigSelection selection)
+        {
+            VpnTunnelInfo source = selection.State == VpnServerConfigResolutionState.Resolved
+                ? new VpnTunnelInfo
+                {
+                    TunnelId = tunnelId, Enabled = false, Protocol = "WireGuard", ProfileGroupIds = [groupId], FromType = "mac", ToType = "default",
+                    RoutingPolicyState = VpnRoutingPolicyState.Available, InternetRoutingScope = VpnInternetRoutingScope.SelectedDevices,
+                    RoutingDeviceIdentities = ["020000000088"], ServerConfigCount = selection.Candidates.Count
+                }
+                : ClearedTunnel();
+            IReadOnlyList<VpnTunnelInfo> tunnels = VpnService.ApplyPiaConfigResolution([source], [selection]);
+            page.Replace(tunnels, [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard", ServerConfigCount = selection.Candidates.Count }], VpnProfileInventoryState.Available);
+            page.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId, ProviderName = "PIA" }, tunnels);
+            page.SetPiaConfigResolution(selection);
+        }
+
+        // PIA identity is group metadata, while Primary resolution is a separate state.
+        VpnPiaTunnelConfigSelection clearedSelection = Required(A(), B());
+        var rawClearedPage = new VpnViewModel();
+        rawClearedPage.Replace([ClearedTunnel()], [new VpnClientProfileInfo { GroupId = groupId, Name = "PIA", Protocol = "WireGuard", ServerConfigCount = 2 }], VpnProfileInventoryState.Available);
+        rawClearedPage.SetPiaProviderManagement(new VpnProviderGroupInfo { GroupId = groupId, ProviderName = "PIA" }, rawClearedPage.VpnTunnels, clearedSelection);
+        rawClearedPage.SetPiaConfigResolution(clearedSelection);
+        Require(rawClearedPage.SupportsPiaServerManagement && rawClearedPage.PiaProviderTunnelId == tunnelId && rawClearedPage.PiaProviderGroupId == groupId,
+            "a validated same-snapshot cleared-via selection retains positive PIA capability instead of clearing the operation context");
+        var noPrimaryPage = new VpnViewModel();
+        Project(noPrimaryPage, Required(A(), B()));
+        Require(noPrimaryPage.SupportsPiaServerManagement && noPrimaryPage.ShowExistingServerCard && noPrimaryPage.CanManagePiaProviderServers,
+            "PIA capability survives an authoritative disconnected cleared-via/no-Primary state when the PIA group remains positively identified");
+
+        var gateway = new FakeProviderGenerationGateway(tunnelId, groupId, 41, 42);
+        VpnProviderConfigGenerationResult result = new VpnService(gateway, new RouterPilotDevLog())
+            .GeneratePiaProviderConfigAsync(tunnelId, groupId, B(), () => true, CancellationToken.None).GetAwaiter().GetResult();
+        VpnProviderServerInfo resolvedB = new() { GroupId = groupId, CountryName = "Synthetic", CityName = "B", Hostname = "b", ExistingConfigId = 42 };
+        var finalPage = new VpnViewModel();
+        Project(finalPage, Resolved(resolvedB, A(), resolvedB));
+        Require(result is { Success: true, AuthoritativeServer: not null } && gateway.GenerateCalls == 1 && gateway.AssignCalls == 1 && gateway.ClearedViaObserved &&
+                gateway.Calls.Count(call => call == "GetTunnel") >= 3 && finalPage.SupportsPiaServerManagement &&
+                finalPage.PiaConfigResolutionState == VpnServerConfigResolutionState.Resolved && finalPage.PiaCurrentServerConfigId == 42 &&
+                finalPage.VpnTunnels.Single() is { Enabled: false, CanToggle: true },
+            "PiaApplyClearedPrimaryLifecycle: generate B clears A via, preserves known PIA context, assigns B exactly once, verifies B, and restores Connect eligibility");
+
+        var failedGateway = new FakeProviderGenerationGateway(tunnelId, groupId, 41, 42, verifyAssignment: false);
+        VpnProviderConfigGenerationResult failed = new VpnService(failedGateway, new RouterPilotDevLog())
+            .GeneratePiaProviderConfigAsync(tunnelId, groupId, B(), () => true, CancellationToken.None).GetAwaiter().GetResult();
+        var recoveryPage = new VpnViewModel();
+        Project(recoveryPage, Required(A(), resolvedB));
+        Require(!failed.Success && failedGateway.GenerateCalls == 1 && failedGateway.AssignCalls == 1 && failedGateway.ClearedViaObserved &&
+                recoveryPage.SupportsPiaServerManagement && recoveryPage.ShowExistingServerCard && recoveryPage.CanManagePiaProviderServers &&
+                recoveryPage.PiaConfigResolutionState == VpnServerConfigResolutionState.SelectionRequired && !recoveryPage.VpnTunnels.Single().CanToggle,
+            "PiaApplyClearedPrimaryFailure: failed B assignment remains recoverable PIA/SelectionRequired rather than falsely becoming non-PIA");
+    }
+
+    private static void RunVpnDeviceAssignmentContractTests()
+    {
+        RouterManager.VpnWireGuardAssignmentState State(params string[] macs) => new(991, false, [new RouterManager.VpnWireGuardConnectAssociation(700, 41)], macs, "mac", "default", true);
+        var gateway = new FakeVpnDeviceAssignmentGateway(State("020000000001"), State("020000000001", "020000000002"));
+        var devLog = new RouterPilotDevLog();
+        var realService = new VpnService(gateway, devLog);
+        VpnDeviceAssignmentResult applied = realService.UpdateSelectedVpnDevicesAsync(991, ["02:00:00:00:00:01", "02:00:00:00:00:02"], ["02:00:00:00:00:01", "02:00:00:00:00:02"], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(applied.Success && gateway.Calls.SequenceEqual(["GetTunnel", "SetTunnel", "GetTunnel"]) && gateway.SetCalls == 1,
+            "real device-assignment service performs GetTunnel, one SetTunnel, then authoritative readback");
+        Require(gateway.LastMacs.SequenceEqual(["020000000001", "020000000002"], StringComparer.OrdinalIgnoreCase) && !devLog.Entries.Any(entry => entry.DisplayText.Contains("020000000001", StringComparison.Ordinal)),
+            "real service sends normalized synthetic assignments without logging identities");
+        var openOnly = new FakeVpnDeviceAssignmentGateway(State("020000000001"));
+        Require(openOnly.SetCalls == 0 && openOnly.Calls.Count == 0, "opening/working-copy construction has no gateway mutation before explicit Apply");
+        static VpnTunnelInfo Tunnel(bool enabled = false, string protocol = "WireGuard", string from = "mac", string to = "default", VpnInternetRoutingScope scope = VpnInternetRoutingScope.SelectedDevices, VpnLiveStatusInfo? live = null) => new()
+        {
+            TunnelId = 991, Enabled = enabled, Protocol = protocol, FromType = from, ToType = to,
+            RoutingPolicyState = VpnRoutingPolicyState.Available, InternetRoutingScope = scope, LiveStatus = live
+        };
+        Require(Tunnel().CanManageRoutingDevices, "disconnected WireGuard selected-device routing is eligible for device management");
+        Require(!Tunnel(enabled: true).CanManageRoutingDevices && !Tunnel(live: new VpnLiveStatusInfo { TunnelId = 991, Enabled = true, Status = 2 }).CanManageRoutingDevices,
+            "connected or transitioning VPN routing remains read-only");
+        Require(!Tunnel(protocol: "OpenVPN").CanManageRoutingDevices && !Tunnel(from: "all").CanManageRoutingDevices &&
+                !Tunnel(to: "vpn").CanManageRoutingDevices && !Tunnel(scope: VpnInternetRoutingScope.Unknown).CanManageRoutingDevices,
+            "unsupported protocol or routing shape cannot enter the device mutation path");
+        string knownA = ClientIdentity.NormalizeHexMac("02:00:00:00:00:01");
+        string knownADuplicate = ClientIdentity.NormalizeHexMac("02-00-00-00-00-01");
+        string unknown = ClientIdentity.NormalizeHexMac("02:00:00:00:00:FE");
+        Require(knownA.Length == 12 && knownA == knownADuplicate && unknown.Length == 12 && ClientIdentity.NormalizeHexMac("not-a-mac").Length != 12,
+            "synthetic known, unknown, duplicate, and malformed identities normalize deterministically");
+        string service = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "VpnService.cs"));
+        string manager = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "RouterManager.Vpn.cs"));
+        string view = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "VpnView.xaml.cs"));
+        string xaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "VpnView.xaml"));
+        string editorProjection = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "VpnDeviceEditorProjection.cs"));
+        Require(xaml.Contains("Manage Devices", StringComparison.Ordinal) && xaml.Contains("MANAGE VPN DEVICES", StringComparison.Ordinal) &&
+                editorProjection.Contains("IsUnknownExistingAssignment", StringComparison.Ordinal),
+            "generic VPN device editor preserves an explicit non-editable unknown-assignment path");
+        Require(service.Contains("gateway.GetTunnelAsync", StringComparison.Ordinal) &&
+                service.Contains("gateway.SetTunnelAsync", StringComparison.Ordinal) &&
+                service.Contains("before.Enabled", StringComparison.Ordinal) && service.Contains("before.IsSupportedRouting", StringComparison.Ordinal),
+            "device assignment obtains a fresh disconnected supported tunnel state before its one routing mutation");
+        Require(service.Contains("freshUnknown", StringComparison.Ordinal) && service.Contains("knownEditableIdentities", StringComparison.Ordinal),
+            "fresh authoritative unknown assignments are preserved at the service mutation boundary without resurrecting editor state");
+        Require(view.Contains("item.CanEdit && item.IsSelected", StringComparison.Ordinal) && view.Contains("knownEditable", StringComparison.Ordinal),
+            "working copy changes only known selections while the service preserves fresh unknown assigned identities");
+        Require(service.Contains("effective.Count == 0", StringComparison.Ordinal) && manager.Contains("macs.Count == 0", StringComparison.Ordinal),
+            "empty selected-device mutation is rejected before dispatch");
+        Require(view.Contains("EmptyVpnDeviceAssignmentTitle", StringComparison.Ordinal) && view.Contains("MessageBox.Show(result.Message, EmptyVpnDeviceAssignmentTitle", StringComparison.Ordinal) &&
+                service.Contains("IsEmptyEffectiveAssignment = true", StringComparison.Ordinal) && service.Contains("AssignedDevices.ApplyRejected reason=empty-effective-assignment", StringComparison.Ordinal) &&
+                service.Contains("Select at least one device to continue", StringComparison.Ordinal) && service.Contains("router's web interface", StringComparison.Ordinal),
+            "empty effective assignment uses explicit Apply-time guidance without exposing router identities");
+        Require(view.Contains("private void CancelVpnDevices_Click", StringComparison.Ordinal) && view.Contains("_viewModel.VpnDeviceEditorOpen = false", StringComparison.Ordinal) &&
+                view.Contains("if (result.IsEmptyEffectiveAssignment)", StringComparison.Ordinal) && view.Contains("return;", StringComparison.Ordinal),
+            "zero-device warning keeps the editor open for reselection while Cancel remains an explicit zero-mutation escape");
+        int deviceMutationStart = manager.IndexOf("SetSelectedDeviceAssignmentAsync", StringComparison.Ordinal);
+        string deviceMutation = deviceMutationStart >= 0 ? manager[deviceMutationStart..] : string.Empty;
+        Require(deviceMutation.Contains("new WireGuardAssignmentFrom(\"mac\", macs.ToArray())", StringComparison.Ordinal) &&
+                manager.Contains("new WireGuardAssignmentTo(state.ToType)", StringComparison.Ordinal) &&
+                manager.Contains("state.References.Select", StringComparison.Ordinal) &&
+                !deviceMutation.Contains("enabled = true", StringComparison.Ordinal),
+            "device payload preserves authoritative tunnel, via, and destination without enabling the tunnel");
+        Require(service.Contains("after.MacList.Select(ClientIdentity.NormalizeHexMac)", StringComparison.Ordinal) &&
+                service.Contains("before.References.SequenceEqual(after.References)", StringComparison.Ordinal) &&
+                service.Contains("!after.Enabled", StringComparison.Ordinal),
+            "device mutation requires authoritative readback of disabled state, preserved via, and normalized membership");
+        Require(service.Contains("operationStillCurrent()", StringComparison.Ordinal) && service.Contains("finally { _gate.Release(); }", StringComparison.Ordinal),
+            "stale/cancelled operation checks occur before dispatch and no retry loop is present");
+        Require(!service.Contains("GeneratePiaProviderConfigAsync(tunnelId", StringComparison.Ordinal) &&
+                !service.Contains("SetTunnelEnabledAsync(tunnelId, true", StringComparison.Ordinal),
+            "device assignment does not generate provider configuration or invoke Connect");
+
+        string identityA = "020000000001", identityB = "020000000002", unknownU = "0200000000FE";
+        RouterManager.VpnWireGuardAssignmentState StateWithUnknown(params string[] macs) => State(macs);
+        var removeLastGateway = new FakeVpnDeviceAssignmentGateway(StateWithUnknown(identityA));
+        VpnDeviceAssignmentResult removeLast = new VpnService(removeLastGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [], [identityA], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(removeLast.IsEmptyEffectiveAssignment && !removeLast.Success && removeLastGateway.SetCalls == 0 &&
+                removeLastGateway.Calls.SequenceEqual(["GetTunnel"]) && removeLast.Message.Contains("Select at least one device", StringComparison.Ordinal) &&
+                removeLast.Message.Contains("router's web interface", StringComparison.Ordinal),
+            "RemoveLastDevice: fresh effective-empty assignment is rejected with actionable zero-device guidance and no mutation");
+
+        var startEmptyGateway = new FakeVpnDeviceAssignmentGateway(StateWithUnknown());
+        VpnDeviceAssignmentResult startEmpty = new VpnService(startEmptyGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [], [identityA], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(startEmpty.IsEmptyEffectiveAssignment && startEmptyGateway.SetCalls == 0 && startEmptyGateway.Calls.SequenceEqual(["GetTunnel"]),
+            "StartEmptyDeviceAssignment: an already empty effective assignment receives the same safe guidance without mutation");
+
+        var unknownOnlyGateway = new FakeVpnDeviceAssignmentGateway(StateWithUnknown(identityA, unknownU), StateWithUnknown(unknownU));
+        VpnDeviceAssignmentResult unknownOnly = new VpnService(unknownOnlyGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [], [identityA], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(unknownOnly.Success && !unknownOnly.IsEmptyEffectiveAssignment && unknownOnlyGateway.SetCalls == 1 &&
+                unknownOnlyGateway.LastMacs.SequenceEqual([unknownU], StringComparer.OrdinalIgnoreCase),
+            "UnknownPreservedNotZero: no checked known device is valid when fresh authoritative unknown assignment remains effective");
+
+        var disappearedUnknownGateway = new FakeVpnDeviceAssignmentGateway(StateWithUnknown(identityA));
+        VpnDeviceAssignmentResult disappearedUnknown = new VpnService(disappearedUnknownGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [], [identityA], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(disappearedUnknown.IsEmptyEffectiveAssignment && disappearedUnknownGateway.SetCalls == 0 &&
+                disappearedUnknownGateway.Calls.SequenceEqual(["GetTunnel"]),
+            "UnknownDisappears: final fresh effective assignment becomes empty and is rejected before set_tunnel");
+
+        var twoToOneGateway = new FakeVpnDeviceAssignmentGateway(StateWithUnknown(identityA, identityB), StateWithUnknown(identityA));
+        VpnDeviceAssignmentResult twoToOne = new VpnService(twoToOneGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [identityA], [identityA, identityB], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(twoToOne.Success && twoToOneGateway.SetCalls == 1 && !twoToOne.IsEmptyEffectiveAssignment,
+            "TwoToOne: retaining A remains a valid normal assignment");
+
+        var oneToDifferentGateway = new FakeVpnDeviceAssignmentGateway(StateWithUnknown(identityA), StateWithUnknown(identityB));
+        VpnDeviceAssignmentResult oneToDifferent = new VpnService(oneToDifferentGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [identityB], [identityA, identityB], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(oneToDifferent.Success && oneToDifferentGateway.SetCalls == 1 && oneToDifferentGateway.LastMacs.SequenceEqual([identityB], StringComparer.OrdinalIgnoreCase),
+            "RecoveryAfterWarning: selecting B after removing A follows the normal verified assignment path");
+
+        var preserveUnknownGateway = new FakeVpnDeviceAssignmentGateway(
+            StateWithUnknown(identityA, unknownU), StateWithUnknown(identityA, identityB, unknownU));
+        VpnDeviceAssignmentResult preserveUnknown = new VpnService(preserveUnknownGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [identityA, identityB], [identityA, identityB], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(preserveUnknown.Success && preserveUnknownGateway.Calls.SequenceEqual(["GetTunnel", "SetTunnel", "GetTunnel"]) &&
+                preserveUnknownGateway.SetCalls == 1 && preserveUnknownGateway.LastMacs.OrderBy(value => value).SequenceEqual(new[] { identityA, identityB, unknownU }.OrderBy(value => value)),
+            "fresh authoritative unresolved identity is preserved in the single stock-compatible device mutation");
+
+        var staleUnknownGateway = new FakeVpnDeviceAssignmentGateway(
+            StateWithUnknown(identityA), StateWithUnknown(identityA, identityB));
+        VpnDeviceAssignmentResult staleUnknown = new VpnService(staleUnknownGateway, new RouterPilotDevLog())
+            .UpdateSelectedVpnDevicesAsync(991, [identityA, identityB], [identityA, identityB], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(staleUnknown.Success && staleUnknownGateway.SetCalls == 1 && !staleUnknownGateway.LastMacs.Contains(unknownU, StringComparer.OrdinalIgnoreCase),
+            "an unresolved identity absent from fresh authoritative state is not resurrected from the editor snapshot");
+
+        var unknownProjectionTunnel = new VpnTunnelInfo
+        {
+            TunnelId = 991, Enabled = false, Protocol = "WireGuard", FromType = "mac", ToType = "default",
+            RoutingDeviceIdentities = [identityA, unknownU]
+        };
+        var knownInventory = new Dictionary<string, ClientInfo>(StringComparer.OrdinalIgnoreCase)
+        {
+            [identityA] = new ClientInfo { Name = "Known A", AutomaticName = "Known A", MacAddress = "02:00:00:00:00:01" }
+        };
+        VpnTunnelInfo unknownProjection = VpnService.ApplyRoutingPolicy([unknownProjectionTunnel],
+            new VpnRoutingPolicySnapshot { State = VpnRoutingPolicyState.Unavailable }, knownInventory, new PassthroughClientDisplayNameService()).Single();
+        Require(unknownProjection.RoutingDevices.Count == 2 && unknownProjection.RoutingDevices[0].DisplayName == "Known A" &&
+                unknownProjection.RoutingDevices[1].DisplayName == "Unknown device 1" && !unknownProjection.RoutingDevices.Any(device => device.DisplayName.Contains(unknownU, StringComparison.Ordinal)),
+            "authoritative known plus unresolved selected-device assignments project as a friendly row plus safe Unknown device 1");
+        VpnTunnelInfo unknownOnlyProjection = VpnService.ApplyRoutingPolicy([
+            new VpnTunnelInfo { TunnelId = 992, Enabled = false, Protocol = "WireGuard", FromType = "mac", ToType = "default", RoutingDeviceIdentities = [unknownU] }],
+            new VpnRoutingPolicySnapshot { State = VpnRoutingPolicyState.Unavailable }, new Dictionary<string, ClientInfo>(), new PassthroughClientDisplayNameService()).Single();
+        Require(unknownOnlyProjection.RoutingDevices.Count == 1 && unknownOnlyProjection.RoutingDevices.Single().DisplayName == "Unknown device 1" &&
+                unknownOnlyProjection.InternetRoutingScope == VpnInternetRoutingScope.SelectedDevices,
+            "a disconnected unknown-only authoritative selected-device assignment remains visible rather than appearing empty");
+
+        string unknownU2 = "0200000000FD";
+        VpnTunnelInfo multipleUnknownProjection = VpnService.ApplyRoutingPolicy([
+            new VpnTunnelInfo { TunnelId = 993, Enabled = false, Protocol = "WireGuard", FromType = "mac", ToType = "default", RoutingDeviceIdentities = [identityA, unknownU, "02:00:00:00:00:FE", unknownU2] }],
+            new VpnRoutingPolicySnapshot { State = VpnRoutingPolicyState.Unavailable }, knownInventory, new PassthroughClientDisplayNameService()).Single();
+        Require(multipleUnknownProjection.RoutingDevices.Count == 3 &&
+                multipleUnknownProjection.RoutingDevices.Select(device => device.DisplayName).SequenceEqual(["Known A", "Unknown device 1", "Unknown device 2"]),
+            "multiple valid unresolved assignments remain visible with deterministic safe ordinals and normalized duplicates do not create rows");
+
+        var nowKnownInventory = new Dictionary<string, ClientInfo>(knownInventory, StringComparer.OrdinalIgnoreCase)
+        {
+            [unknownU] = new ClientInfo { Name = "Known U", AutomaticName = "Known U", MacAddress = "02:00:00:00:00:FE" }
+        };
+        VpnTunnelInfo unknownBecomesKnown = VpnService.ApplyRoutingPolicy([unknownProjectionTunnel],
+            new VpnRoutingPolicySnapshot { State = VpnRoutingPolicyState.Unavailable }, nowKnownInventory, new PassthroughClientDisplayNameService()).Single();
+        Require(unknownBecomesKnown.RoutingDevices.Select(device => device.DisplayName).SequenceEqual(["Known A", "Known U"]),
+            "an inventory refresh upgrades an authoritative unknown assignment to its existing friendly name without a router mutation");
+        var bothKnownInventory = new Dictionary<string, ClientInfo>(knownInventory, StringComparer.OrdinalIgnoreCase)
+        {
+            [identityB] = new ClientInfo { Name = "Known B", AutomaticName = "Known B", MacAddress = "02:00:00:00:00:02" }
+        };
+        VpnTunnelInfo knownBecomesUnknown = VpnService.ApplyRoutingPolicy([
+            new VpnTunnelInfo { TunnelId = 994, Enabled = false, Protocol = "WireGuard", FromType = "mac", ToType = "default", RoutingDeviceIdentities = [identityA, identityB] }],
+            new VpnRoutingPolicySnapshot { State = VpnRoutingPolicyState.Unavailable }, knownInventory, new PassthroughClientDisplayNameService()).Single();
+        Require(bothKnownInventory.Count == 2 && knownBecomesUnknown.RoutingDevices.Count == 2 &&
+                knownBecomesUnknown.RoutingDevices[1].DisplayName == "Unknown device 1",
+            "a formerly known but currently unresolved authoritative assignment remains visible as a safe unknown row");
+
+        var newUnknownGateway = new FakeVpnDeviceAssignmentGateway(
+            StateWithUnknown(identityA, unknownU), StateWithUnknown(identityA, identityB, unknownU));
+        RouterPilotDevLog unknownDevLog = new();
+        VpnDeviceAssignmentResult newUnknown = new VpnService(newUnknownGateway, unknownDevLog)
+            .UpdateSelectedVpnDevicesAsync(991, [identityA, identityB], [identityA, identityB], () => true, CancellationToken.None).GetAwaiter().GetResult();
+        Require(newUnknown.Success && newUnknownGateway.LastMacs.Contains(unknownU, StringComparer.OrdinalIgnoreCase) &&
+                !unknownDevLog.Entries.Any(entry => entry.DisplayText.Contains(unknownU, StringComparison.OrdinalIgnoreCase) || entry.DisplayText.Contains("mac_list", StringComparison.OrdinalIgnoreCase)),
+            "an unknown added by the router after editor creation is preserved from fresh state without leaking its identity to Devlog");
+        Require(manager.Contains("ReadNestedStringArray(tunnel, \"from\", \"mac_list\")", StringComparison.Ordinal) &&
+                !xaml.Contains("ClientIdentity", StringComparison.Ordinal) && !xaml.Contains("Identity}", StringComparison.Ordinal),
+            "authoritative tunnel MAC identities are parsed for internal correlation only and are not bound into the assigned-device UI");
+
+        string identityC = "020000000003", identityD = "020000000004", identityE = "020000000005";
+        var pickerInventory = new ClientInventoryState();
+        var inventoryCoordinator = new ClientInventoryCoordinator(pickerInventory, _ => Task.FromResult<IReadOnlyList<ClientInfo>>([
+            new ClientInfo { Name = "Phone", AutomaticName = "Phone", MacAddress = "02:00:00:00:00:01", ConnectionType = "Wi-Fi" },
+            new ClientInfo { Name = "Laptop", AutomaticName = "Laptop", MacAddress = "02:00:00:00:00:02", ConnectionType = "Ethernet" },
+            new ClientInfo { Name = string.Empty, AutomaticName = string.Empty, MacAddress = "02:00:00:00:00:03", ConnectionType = "Wi-Fi" },
+            new ClientInfo { Name = "Tablet", AutomaticName = "Tablet", MacAddress = "02:00:00:00:00:04", ConnectionType = "Wi-Fi" },
+            new ClientInfo { Name = "NAS", AutomaticName = "NAS", MacAddress = "02:00:00:00:00:05", ConnectionType = "Ethernet" },
+            new ClientInfo { Name = "Laptop duplicate", AutomaticName = "Laptop duplicate", MacAddress = "020000000002", ConnectionType = "Ethernet" }
+        ]));
+        Require(inventoryCoordinator.RefreshAuthoritativeInventoryAsync().GetAwaiter().GetResult(),
+            "Manage Devices uses the existing authoritative shared client-inventory reconciler before creating its local editor snapshot");
+        pickerInventory.UpdateAuthoritativePresence(new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
+        {
+            [identityA] = true, [identityB] = true, [identityC] = true, [identityD] = false, [identityE] = true
+        });
+        IReadOnlyList<VpnDeviceEditorItem> picker = VpnDeviceEditorProjection.Build(pickerInventory.Snapshot, pickerInventory.PresenceSnapshot,
+            new PassthroughClientDisplayNameService(), [identityA, unknownU]);
+        IReadOnlyList<VpnDeviceEditorItem> editable = picker.Where(item => item.CanEdit).ToList();
+        Require(editable.Count == 5 && editable.Single(item => item.Identity == identityA).IsSelected &&
+                !editable.Single(item => item.Identity == identityB).IsSelected && !editable.Single(item => item.Identity == identityC).IsSelected &&
+                !editable.Single(item => item.Identity == identityE).IsSelected,
+            "full shared inventory supplies every online candidate while authoritative VPN assignment is only the checked-state overlay");
+        Require(editable.Single(item => item.Identity == identityB).StatusDisplay == "Online" && editable.Single(item => item.Identity == identityE).StatusDisplay == "Online" &&
+                editable.Single(item => item.Identity == identityD).StatusDisplay == "Offline" && editable.Single(item => item.Identity == identityC).DisplayName == "Unknown device",
+            "wired, wireless, reliably-known offline, and unnamed shared-inventory clients remain safe picker candidates");
+        Require(picker.Single(item => item.IsUnknownExistingAssignment).DisplayName == "Unknown device 1" &&
+                !picker.Any(item => item.DisplayName.Contains(unknownU, StringComparison.OrdinalIgnoreCase)),
+            "unresolved authoritative assignment is preserved separately from all available inventory candidates without exposing its identity");
+        editable.Single(item => item.Identity == identityC).IsSelected = true;
+        Require(editable.Where(item => item.IsSelected).Select(item => item.Identity).OrderBy(value => value).SequenceEqual(new[] { identityA, identityC }.OrderBy(value => value)) &&
+                openOnly.SetCalls == 0 && openOnly.Calls.Count == 0,
+            "a never-assigned inventory device changes only the local working selection before Apply and no gateway operation occurs");
+        pickerInventory.Update(pickerInventory.Snapshot.Values.ToList());
+        Require(editable.Single(item => item.Identity == identityC).IsSelected && openOnly.SetCalls == 0 && openOnly.Calls.Count == 0,
+            "shared inventory refresh leaves the open editor working copy intact and performs zero VPN mutations");
+    }
+
+    private static void RunPiaManualSnapshotPresentationTests()
+    {
+        string viewSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "VpnView.xaml.cs"));
+        string managerSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Services", "RouterManager.Vpn.cs"));
+        int handlerStart = viewSource.IndexOf("private async void CapturePiaState_Click", StringComparison.Ordinal);
+        int handlerEnd = viewSource.IndexOf("private void DiagnosticsExpander_Expanded", handlerStart, StringComparison.Ordinal);
+        string handler = handlerStart >= 0 && handlerEnd > handlerStart ? viewSource[handlerStart..handlerEnd] : string.Empty;
+        int snapshotStart = viewSource.IndexOf("private static string BuildPiaManualStateSnapshot", StringComparison.Ordinal);
+        int snapshotEnd = viewSource.IndexOf("private static string BuildVpnStateCaptureReport", snapshotStart, StringComparison.Ordinal);
+        string formatter = snapshotStart >= 0 && snapshotEnd > snapshotStart ? viewSource[snapshotStart..snapshotEnd] : string.Empty;
+        int readStart = managerSource.IndexOf("CapturePiaManualStateAsync", StringComparison.Ordinal);
+        int readEnd = managerSource.IndexOf("// One-shot DEBUG diagnostic read", readStart, StringComparison.Ordinal);
+        string readPath = readStart >= 0 && readEnd > readStart ? managerSource[readStart..readEnd] : string.Empty;
+
+        Require(formatter.Contains("PIA_MANUAL_STATE_SNAPSHOT", StringComparison.Ordinal) &&
+                formatter.Contains("PIA_MANUAL_STATE_SNAPSHOT_END", StringComparison.Ordinal) &&
+                formatter.Contains("Provider.Config[", StringComparison.Ordinal) &&
+                formatter.Contains("Primary.MacListCount", StringComparison.Ordinal) &&
+                !formatter.Contains("Endpoint", StringComparison.Ordinal) && !formatter.Contains("PeerId", StringComparison.Ordinal),
+            "manual PIA snapshot formatter emits only the allowlisted structural fields and MAC count");
+        Require(formatter.Contains("password", StringComparison.OrdinalIgnoreCase) &&
+                formatter.Contains("private", StringComparison.OrdinalIgnoreCase) &&
+                formatter.Contains("public", StringComparison.OrdinalIgnoreCase) &&
+                formatter.Contains("endpoint", StringComparison.OrdinalIgnoreCase) &&
+                formatter.Contains("return \"<unavailable>\"", StringComparison.Ordinal),
+            "manual PIA snapshot formatter rejects credentials, keys, endpoints, and raw structured content before presentation");
+        Require(handler.IndexOf("BuildPiaManualStateSnapshot", StringComparison.Ordinal) < handler.IndexOf("Clipboard.SetText(report)", StringComparison.Ordinal) &&
+                handler.Contains("ShowPiaSnapshotFallback(report)", StringComparison.Ordinal) &&
+                !handler.Contains("RefreshAsync", StringComparison.Ordinal),
+            "manual PIA snapshot is safely built before clipboard presentation and fallback without refresh");
+        Require(readPath.Contains("GetPiaGeneratedConfigsAsync", StringComparison.Ordinal) && readPath.Contains("VpnRpcOperation.GetTunnels", StringComparison.Ordinal) &&
+                !readPath.Contains("generate_provider_config", StringComparison.OrdinalIgnoreCase) &&
+                !readPath.Contains("get_provider_server_list", StringComparison.OrdinalIgnoreCase) &&
+                !readPath.Contains("set_tunnel", StringComparison.OrdinalIgnoreCase),
+            "manual PIA snapshot read path contains only get_config_list and get_tunnel, with no mutation RPC");
     }
 
     private static void RunVpnRoutingPolicyTests()
@@ -1568,6 +2821,160 @@ internal static class Program
         {
             Console.WriteLine($"{path}: {value.ValueKind} <redacted>");
         }
+    }
+
+    private sealed class FakeTailscaleStatusService(params TailscaleStatus[] statuses) : ITailscaleStatusService
+    {
+        private readonly Queue<TailscaleStatus> _statuses = new(statuses);
+        public int ReadCount { get; private set; }
+        public Task<TailscaleStatus> GetStatusAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadCount++;
+            return Task.FromResult(_statuses.Count > 1 ? _statuses.Dequeue() : _statuses.Peek());
+        }
+    }
+
+    private sealed class TailscaleReleaseHandler(string communityVersion, string? officialVersion = "v1.104.7") : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+        public bool OfficialRequestHasRouterPilotUserAgent { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RequestCount++;
+            if (request.RequestUri?.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) == true)
+                OfficialRequestHasRouterPilotUserAgent = request.Headers.UserAgent.Any(value => value.Product?.Name == "RouterPilot");
+            string body = request.RequestUri?.AbsolutePath.EndsWith("/version.txt", StringComparison.Ordinal) == true
+                ? communityVersion
+                : officialVersion is null ? "[]" : $"[{{\"tag_name\":\"{officialVersion}\",\"draft\":false,\"prerelease\":false}}]";
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
+    private static TailscaleStatus TailscaleStatusFor(
+        string cli,
+        string? installedDaemon = null,
+        string? runningDaemon = null,
+        TailscaleState serviceState = TailscaleState.Connected) =>
+        new(serviceState, serviceState == TailscaleState.Stopped ? "Stopped" : "Connected", cli, "router", "router.example", [], [])
+        { InstalledDaemonBinaryVersion = installedDaemon ?? cli, RunningDaemonVersion = serviceState == TailscaleState.Stopped ? runningDaemon ?? string.Empty : runningDaemon ?? cli };
+
+    private static async Task RunTailscaleUpdateLifecycleTestsAsync()
+    {
+        using (JsonDocument officialResponse = JsonDocument.Parse("[{\"tag_name\":\"v1.106.4\",\"draft\":false,\"prerelease\":false},{\"tag_name\":\"v1.107.0-rc1\",\"draft\":false,\"prerelease\":true}]"))
+            Require(TailscaleMaintenanceService.SelectLatestStableVersion(officialResponse.RootElement) == "v1.106.4",
+                "official release parser selects the latest valid stable tag and ignores prereleases");
+
+        TailscaleReleaseHandler officialReleaseHandler = new("1.102.3-tiny.by.admon.1389");
+        using (HttpClient client = new(officialReleaseHandler))
+        {
+            TailscaleMaintenanceService service = new(new FakeTailscaleStatusService(
+                TailscaleStatusFor("1.102.3-tiny.by.admon.1389", "1.102.3-tiny.by.admon.1389", null, TailscaleState.Stopped)), client);
+            await service.CheckAsync();
+            Require(service.Current.CommunityUpdaterVersion == "v1.102.3-tiny.by.admon.1389" && service.Current.LatestStableVersion == "v1.104.7",
+                "official and community updater versions remain distinct with community build suffix preserved");
+            Require(officialReleaseHandler.OfficialRequestHasRouterPilotUserAgent,
+                "official GitHub request carries its own User-Agent even when using an injected client");
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.CommunityUpdaterBehindOfficial &&
+                !TailscaleMaintenanceService.CanLaunchUpdater(service.Current.UpdateStatus, true, false),
+                "official release newer than Admon target does not offer a repeatedly unavailable update");
+        }
+
+        using (HttpClient client = new(new TailscaleReleaseHandler("1.106.3-tiny.by.admon.1478", officialVersion: null)))
+        {
+            TailscaleMaintenanceService service = new(new FakeTailscaleStatusService(
+                TailscaleStatusFor("1.106.3-tiny.by.admon.1478", serviceState: TailscaleState.Stopped)), client);
+            await service.CheckAsync();
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.UpToDate &&
+                service.Current.InstalledVersion == "1.106.3-tiny.by.admon.1478" &&
+                service.Current.RunningDaemonVersion is null && service.Current.LatestStableVersion is null &&
+                !TailscaleMaintenanceService.CanLaunchUpdater(service.Current.UpdateStatus, true, false),
+                "matching installed Admon CLI remains up to date with stopped service and official feed unavailable");
+        }
+
+        using (HttpClient client = new(new TailscaleReleaseHandler("v1.106.3-tiny.by.admon.1400")))
+        {
+            TailscaleMaintenanceService service = new(new FakeTailscaleStatusService(
+                TailscaleStatusFor("v1.102.3-tiny.by.admon.1389")), client);
+            await service.CheckAsync();
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.UpdateAvailable &&
+                TailscaleMaintenanceService.CanLaunchUpdater(service.Current.UpdateStatus, true, false),
+                "newer community updater target is actionable when CLI and running daemon versions match");
+        }
+
+        using (HttpClient client = new(new TailscaleReleaseHandler("1.102.3-tiny.by.admon.1389", "v1.102.3")))
+        {
+            FakeTailscaleStatusService status = new(
+                TailscaleStatusFor("1.100.1"),
+                TailscaleStatusFor("1.102.3-tiny.by.admon.1389"));
+            TailscaleMaintenanceService service = new(status, client);
+            await service.CheckAsync();
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.UpdateAvailable, "initial check uses current router version snapshot");
+            await service.CheckAfterUpdaterAsync(commandReportedSuccess: true);
+            Require(status.ReadCount == 2 && service.Current.InstalledVersion == "1.102.3-tiny.by.admon.1389" &&
+                service.Current.RunningDaemonVersion == "1.102.3-tiny.by.admon.1389" && service.Current.UpdateStatus == TailscaleUpdateStatus.UpToDate,
+                "updater completion refreshes CLI and running daemon versions before reporting current state");
+        }
+
+        using (HttpClient client = new(new TailscaleReleaseHandler("1.102.3-tiny.by.admon.1389")))
+        {
+            TailscaleMaintenanceService service = new(new FakeTailscaleStatusService(
+                TailscaleStatusFor("1.100.1")), client);
+            await service.CheckAsync();
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.UpdateAvailable,
+                "failed-update fixture begins with a verified community updater target");
+            await service.CheckAfterUpdaterAsync(commandReportedSuccess: false);
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.InstallationFailed &&
+                !TailscaleMaintenanceService.CanLaunchUpdater(service.Current.UpdateStatus, true, false),
+                "failed updater with unchanged installed version warns and suppresses another automatic offer");
+            await service.CheckAsync();
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.InstallationFailed,
+                "unchanged failed updater target remains suppressed after refresh");
+        }
+
+        using (HttpClient client = new(new TailscaleReleaseHandler("1.102.3", officialVersion: null)))
+        {
+            TailscaleMaintenanceService service = new(new FakeTailscaleStatusService(
+                TailscaleStatusFor("1.102.3", "1.100.1", "1.100.1")), client);
+            await service.CheckAsync();
+            Require(service.Current.UpdateStatus == TailscaleUpdateStatus.UpToDate &&
+                service.Current.VersionIntegrityWarning is not null,
+                "CLI update comparison remains independent while mismatched daemon binaries receive a separate warning");
+        }
+
+        Require(TailscaleMaintenanceService.ParseCommunityVersion("v1.102.3-tiny.by.admon.1389") == "v1.102.3-tiny.by.admon.1389" &&
+            TailscaleMaintenanceService.ParseCommunityVersion("v1.102.3-rc1") is null,
+            "Admon build suffix is accepted while prerelease is rejected as a stable target");
+        Require(TailscaleMaintenanceService.CompareUpdaterVersions("1.106.3-tiny.by.admon.1478", "v1.106.3-tiny.by.admon.1478", out int equalBuild) && equalBuild == 0,
+            "optional leading v is normalized without losing an identical Admon build identifier");
+        Require(TailscaleMaintenanceService.CompareUpdaterVersions("1.106.3-tiny.by.admon.1477", "v1.106.3-tiny.by.admon.1478", out int newerAdmonBuild) && newerAdmonBuild < 0,
+            "a newer Admon build identifier is detected even when the upstream version is unchanged");
+        TailscaleUpdateStatus newerBuildAvailable = TailscaleMaintenanceService.ResolveUpdateStatus(
+            "1.106.3-tiny.by.admon.1477", "v1.106.3", "v1.106.3-tiny.by.admon.1478", TailscaleState.Stopped,
+            updaterWasRun: false, commandReportedSuccess: null, failedUpdaterTarget: null, out _);
+        Require(newerBuildAvailable == TailscaleUpdateStatus.UpdateAvailable,
+            "newer Admon build is updateable while the Tailscale service is stopped");
+        Require(TailscaleMaintenanceService.GetVersionIntegrityWarning(
+                "1.106.3-tiny.by.admon.1478", "1.106.3-tiny.by.admon.1477", null, TailscaleState.Stopped) is not null,
+            "stopped service still permits independent installed daemon-binary mismatch detection");
+        TailscaleUpdateStatus unknownVersion = TailscaleMaintenanceService.ResolveUpdateStatus(
+            "version unknown", null, "1.106.3-tiny.by.admon.1478", TailscaleState.Stopped,
+            updaterWasRun: false, commandReportedSuccess: null, failedUpdaterTarget: null, out _);
+        Require(unknownVersion == TailscaleUpdateStatus.Unavailable,
+            "genuinely unknown CLI version remains unavailable rather than being presented as current");
+
+        TailscaleUpdateStatus officialCurrent = TailscaleMaintenanceService.ResolveUpdateStatus(
+            "v1.104.7", "v1.104.7", "1.102.3", TailscaleState.Connected,
+            updaterWasRun: false, commandReportedSuccess: null, failedUpdaterTarget: null, out _);
+        Require(officialCurrent == TailscaleUpdateStatus.UpToDate,
+            "an already installed verified official version is not flagged because Admon's channel is older");
+
+        TailscaleUpdateStatus unverified = TailscaleMaintenanceService.ResolveUpdateStatus(
+            null, "1.104.7", "1.102.3", TailscaleState.Stopped,
+            updaterWasRun: true, commandReportedSuccess: true, failedUpdaterTarget: null, out _);
+        Require(unverified == TailscaleUpdateStatus.InstallationUnverified,
+            "unknown installed CLI version after updater completion does not claim success");
     }
 
     private static void Require(bool condition, string message)

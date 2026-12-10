@@ -9,6 +9,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Win32;
+using RouterPilot.Configuration;
 using RouterPilot.Models;
 using RouterPilot.Services;
 using RouterPilot.ViewModels;
@@ -50,19 +51,19 @@ public partial class MaintenanceView : UserControl
 
     private void ApplyMaintenanceTab(MaintenanceTab tab)
     {
-        Set(OverviewStatusSection, tab == MaintenanceTab.Overview || tab == MaintenanceTab.Health);
-        Set(OverviewCurrentSection, tab == MaintenanceTab.Overview || tab == MaintenanceTab.Health);
-        Set(QuickActionsSection, tab == MaintenanceTab.Overview);
-        Set(RouterLifecycleSummarySection, tab == MaintenanceTab.Overview);
-        Set(DiagnosticsSection, tab == MaintenanceTab.Support);
+        Set(OverviewStatusSection, tab == MaintenanceTab.Health);
+        Set(OverviewCurrentSection, tab == MaintenanceTab.Health);
+        Set(MaintenanceDesignSection, tab == MaintenanceTab.Overview);
+        Set(QuickActionsSection, false);
+        Set(ServiceActionsSection, false);
+        Set(DiagnosticsSection, false);
         Set(SnapshotsSection, tab == MaintenanceTab.Snapshots);
         Set(AdGuardHomeSection, tab == MaintenanceTab.AdGuardHome);
         Set(TailscaleSection, tab == MaintenanceTab.Tailscale);
         Set(ReportsSection, tab == MaintenanceTab.Reports);
         Set(SupportSection, tab == MaintenanceTab.Support);
-        Set(BackupSection, tab == MaintenanceTab.Support);
-        Set(HistorySection, tab == MaintenanceTab.LogsEvents);
-        Set(ServicesSection, tab == MaintenanceTab.Overview || tab == MaintenanceTab.Health);
+        Set(BackupSection, false);
+        Set(ServicesSection, tab == MaintenanceTab.Health);
     }
 
     private static void Set(UIElement element, bool visible) => element.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
@@ -148,8 +149,11 @@ public partial class MaintenanceView : UserControl
     private async Task RunActionAsync(MaintenanceViewModel viewModel, MaintenanceActionItem action) =>
         await viewModel.ExecuteAsync(action, _refreshAll);
 
-    private void ViewActionHistory_Click(object sender, RoutedEventArgs e) =>
-        MaintenanceHistoryHeading.BringIntoView();
+    private void ViewActionHistory_Click(object sender, RoutedEventArgs e)
+    {
+        if (Window.GetWindow(this) is DashboardWindow window)
+            window.NavigateToActivity("All activity", "Maintenance");
+    }
 
     private void CopyLastResult_Click(object sender, RoutedEventArgs e)
     {
@@ -294,6 +298,25 @@ public partial class MaintenanceView : UserControl
         }
     }
 
+    private void OpenRouterAdministration_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            SettingsService settingsService = new();
+            RouterConnectionOptions options = settingsService.CreateConnectionOptions(settingsService.Load());
+            Uri uri = new RouterEndpointProvider(options).RouterBaseUri;
+            if (uri.Scheme is not ("http" or "https"))
+                return;
+
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch
+        {
+            MessageBox.Show("The configured router administration address is not valid.", "Open router administration",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private void CopySupportSnapshot_Click(object sender, RoutedEventArgs e)
     {
         if (DataContext is not MaintenanceViewModel viewModel) return;
@@ -359,12 +382,12 @@ public partial class MaintenanceView : UserControl
         if (DataContext is not MaintenanceViewModel viewModel || !viewModel.CanLaunchAdGuardHomeUpdater) return;
         try
         {
-            AdGuardHomeUpdateDialog dialog = new(viewModel.AdGuardHomeInstalledVersion, viewModel.AdGuardHomeLatestStableVersion) { Owner = Window.GetWindow(this) };
+            AdGuardHomeUpdateDialog dialog = new(viewModel.AdGuardHomeInstalledVersion, viewModel.AdGuardHomeLatestStableVersion, viewModel.IsAdGuardHomePrerelease) { Owner = Window.GetWindow(this) };
             if (dialog.ShowDialog() != true || !viewModel.CanLaunchAdGuardHomeUpdater) return;
             OpenBuiltInMaintenanceConsole(
                 viewModel,
                 MaintenanceInteractiveOperation.CreateAdGuardHomeUpdate(dialog.SelectSpecificRelease, dialog.IgnoreFreeSpaceCheck),
-                viewModel.CheckAdGuardHomeAsync);
+                _ => viewModel.CheckAdGuardHomeAsync());
         }
         catch (Exception ex)
         {
@@ -387,12 +410,12 @@ public partial class MaintenanceView : UserControl
         if (DataContext is not MaintenanceViewModel viewModel || !viewModel.CanLaunchTailscaleUpdater) return;
         try
         {
-            TailscaleUpdateDialog dialog = new(viewModel.TailscaleInstalledVersion, viewModel.TailscaleLatestStableVersion) { Owner = Window.GetWindow(this) };
+            TailscaleUpdateDialog dialog = new(viewModel.TailscaleInstalledVersion, viewModel.TailscaleCommunityUpdaterVersion) { Owner = Window.GetWindow(this) };
             if (dialog.ShowDialog() == true && viewModel.CanLaunchTailscaleUpdater)
                 OpenBuiltInMaintenanceConsole(
                     viewModel,
                     MaintenanceInteractiveOperation.CreateTailscaleUpdate(dialog.Options),
-                    viewModel.CheckTailscaleAsync);
+                    viewModel.CheckTailscaleAfterUpdaterAsync);
         }
         catch (Exception ex)
         {
@@ -439,7 +462,7 @@ public partial class MaintenanceView : UserControl
     private void OpenBuiltInMaintenanceConsole(
         MaintenanceViewModel viewModel,
         MaintenanceInteractiveOperation operation,
-        Func<Task> postOperationRefresh)
+        Func<MaintenanceInteractiveSessionStatus, Task> postOperationRefresh)
     {
         if (_interactiveConsole is { IsVisible: true })
         {

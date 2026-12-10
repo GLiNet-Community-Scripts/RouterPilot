@@ -28,19 +28,50 @@ namespace RouterPilot
         protected override async void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            DispatcherUnhandledException += (_, args) =>
+            {
+                StartupDiagnostics.Write($"Unhandled dispatcher exception: {args.Exception.GetType().Name}: {args.Exception.Message}; {args.Exception.StackTrace}");
+            };
+            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            {
+                if (args.ExceptionObject is Exception exception)
+                    StartupDiagnostics.Write($"Unhandled application exception: {exception.GetType().Name}: {exception.Message}; {exception.StackTrace}");
+            };
+            StartupDiagnostics.Write("Application startup entered.");
 
             try
             {
+                string? conflictingPath = GetOtherRouterPilotExecutablePath();
+#if DEBUG
+                bool avoidActivatingOtherBuild = conflictingPath is not null &&
+                    !PathsEqual(conflictingPath, Environment.ProcessPath);
+#else
+                bool avoidActivatingOtherBuild = false;
+#endif
                 if (!SingleInstanceCoordinator.TryAcquire(
                         RequestDashboardActivation,
-                        out _singleInstance))
+                        out _singleInstance,
+                        signalExistingInstance: !avoidActivatingOtherBuild))
                 {
+                    StartupDiagnostics.Write(avoidActivatingOtherBuild
+                        ? "Startup exited intentionally: another RouterPilot executable owns the single-instance mutex; development activation was suppressed."
+                        : "Startup exited intentionally: another RouterPilot instance owns the single-instance mutex and was signalled for activation.");
+                    if (avoidActivatingOtherBuild)
+                    {
+                        MessageBox.Show(
+                            $"Another RouterPilot instance is already running:\n{conflictingPath}\n\nClose it normally before launching this development build.",
+                            "RouterPilot development launch",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    }
                     Shutdown();
                     return;
                 }
             }
-            catch (Exception)
+            catch (Exception exception)
             {
+                StartupDiagnostics.Write($"Startup exited because single-instance verification failed: {exception.GetType().Name}: {exception.Message}; {exception.StackTrace}");
                 MessageBox.Show(
                     "RouterPilot could not verify whether another instance is running.",
                     "RouterPilot",
@@ -50,10 +81,13 @@ namespace RouterPilot
                 return;
             }
 
+            StartupDiagnostics.Write("Single-instance ownership acquired; continuing startup.");
+
             var applicationDataPaths = new ApplicationDataPathProvider();
             applicationDataPaths.MigrateLegacyData();
 
             var serviceCollection = new ServiceCollection();
+            serviceCollection.AddSingleton<IRouterPilotDevLog, RouterPilotDevLog>();
             serviceCollection.AddSingleton(applicationDataPaths);
             serviceCollection.AddSingleton<IUiDispatcher>(_ => new WpfUiDispatcher(Dispatcher));
             serviceCollection.AddSingleton<SettingsService>();
@@ -102,6 +136,13 @@ namespace RouterPilot
             serviceCollection.AddSingleton<INetworkHealthService, NetworkHealthService>();
             serviceCollection.AddSingleton<FavouriteDeviceMonitoringService>();
             serviceCollection.AddSingleton(sp => new DiagnosticsHistoryService(Dispatcher));
+            serviceCollection.AddSingleton(sp => new ActivityLogService(
+                Dispatcher,
+                sp.GetRequiredService<TimelineService>(),
+                sp.GetRequiredService<NotificationService>(),
+                sp.GetRequiredService<MaintenanceHistoryService>(),
+                sp.GetRequiredService<DiagnosticsHistoryService>(),
+                sp.GetRequiredService<IRouterPilotDevLog>()));
             serviceCollection.AddSingleton<DiagnosticsExecutionService>();
             serviceCollection.AddSingleton<RouterDiagnosticsToolService>();
             serviceCollection.AddSingleton<IBackupRestoreService, BackupRestoreService>();
@@ -111,9 +152,15 @@ namespace RouterPilot
             serviceCollection.AddSingleton<RouterStateSnapshotService>();
             serviceCollection.AddSingleton<FirmwareUpdateService>();
             serviceCollection.AddSingleton<AdGuardHomeMaintenanceService>();
-            serviceCollection.AddSingleton<TailscaleMaintenanceService>();
+            // Tailscale release checks need their own 10-second HTTP client and
+            // GitHub User-Agent. Do not let DI supply the shared 3-second client
+            // used by unrelated identity lookups.
+            serviceCollection.AddSingleton(sp => new TailscaleMaintenanceService(
+                sp.GetRequiredService<ITailscaleStatusService>(),
+                developerLog: sp.GetRequiredService<IRouterPilotDevLog>()));
             serviceCollection.AddSingleton<GlInetFirmwareCatalogService>();
             serviceCollection.AddSingleton<IInternetSpeedTestService, InternetSpeedTestService>();
+            serviceCollection.AddSingleton<IDataStatisticsReader, RouterManagerDataStatisticsReader>();
             serviceCollection.AddSingleton<DataStatisticsService>();
             serviceCollection.AddTransient<ApplicationTrafficDetailsViewModel>();
             serviceCollection.AddSingleton<DhcpReservationValidator>();
@@ -152,14 +199,12 @@ namespace RouterPilot
             serviceCollection.AddSingleton<AdGuardAvailabilityService>();
             serviceCollection.AddSingleton<AdGuardMaintenanceStateService>();
             serviceCollection.AddSingleton<NewDeviceNotificationTracker>();
-            serviceCollection.AddSingleton<NotificationCentreViewModel>();
             serviceCollection.AddSingleton<TimelineViewModel>();
             // The dashboard window and read-only projections share this single
             // application state instance.
             serviceCollection.AddSingleton<DashboardViewModel>();
             serviceCollection.AddSingleton<ClientsViewModel>();
             serviceCollection.AddTransient<KnownDevicesViewModel>();
-            serviceCollection.AddTransient<LogsViewModel>();
             serviceCollection.AddSingleton<RouterLogsViewModel>();
             serviceCollection.AddSingleton<ISqmManagementService, SqmManagementService>();
             serviceCollection.AddSingleton<SqmManagementViewModel>();
@@ -174,12 +219,15 @@ namespace RouterPilot
             serviceCollection.AddTransient<GlobalSearchViewModel>();
             serviceCollection.AddTransient<SettingsViewModel>();
             _services = serviceCollection.BuildServiceProvider();
+            _ = Services.GetRequiredService<ActivityLogService>();
+            Services.GetRequiredService<IRouterPilotDevLog>().Write(RouterPilotDevLogCategory.App, "RouterPilot started");
 
             await Services.GetRequiredService<NotificationService>()
                 .InitializeAsync();
             await Services.GetRequiredService<MaintenanceHistoryService>()
                 .InitializeAsync();
             _ = Services.GetRequiredService<TimelineService>().InitializeAsync();
+            Services.GetRequiredService<ActivityLogService>().Refresh();
             await Services.GetRequiredService<IMetricHistoryService>().InitializeAsync();
             _ = Services.GetRequiredService<IClientPresenceHistoryService>();
             _ = Services.GetRequiredService<IInternetSpeedTestService>().InitializeAsync();
@@ -196,6 +244,7 @@ namespace RouterPilot
 
             if (!HasUsableSavedSettings())
             {
+                StartupDiagnostics.Write("Startup selected first-run setup because usable saved router settings were not available.");
                 ShutdownMode = ShutdownMode.OnExplicitShutdown;
                 Window settingsWindow = CreateFirstRunSettingsWindow();
                 MainWindow = settingsWindow;
@@ -204,6 +253,7 @@ namespace RouterPilot
             }
 
             StartMainApplication();
+            StartupDiagnostics.Write("Main application window startup completed.");
         }
 
         public void CompleteFirstRun(Window settingsWindow)
@@ -454,6 +504,7 @@ namespace RouterPilot
 
         protected override void OnExit(ExitEventArgs e)
         {
+            StartupDiagnostics.Write($"Application shutdown requested; exit code {Environment.ExitCode}.");
             if (_services is not null)
             {
                 try
@@ -470,6 +521,38 @@ namespace RouterPilot
             _singleInstance = null;
             base.OnExit(e);
         }
+
+        private static string? GetOtherRouterPilotExecutablePath()
+        {
+            foreach (Process process in Process.GetProcessesByName("RouterPilot"))
+            {
+                try
+                {
+                    if (process.Id == Environment.ProcessId)
+                        continue;
+                    string? path = process.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(path))
+                        return path;
+                }
+                catch (Exception exception) when (
+                    exception is InvalidOperationException or System.ComponentModel.Win32Exception or System.NotSupportedException)
+                {
+                    // The mutex remains authoritative; in Debug, unknown ownership
+                    // must not silently activate a possibly installed build.
+                    return "<executable path unavailable>";
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+            return null;
+        }
+
+        private static bool PathsEqual(string? first, string? second) =>
+            !string.IsNullOrWhiteSpace(first) &&
+            !string.IsNullOrWhiteSpace(second) &&
+            string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
 
         private bool HasUsableSavedSettings()
         {
@@ -510,5 +593,6 @@ namespace RouterPilot
                 Content = new SettingsView()
             };
         }
+
     }
 }
