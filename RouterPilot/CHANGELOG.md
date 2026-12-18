@@ -1,5 +1,27 @@
 # RouterPilot Changelog
 
+## 3.0.2 — Reliability and quality of life update
+
+- Improves separate AdGuard Home credential handling for router-hosted installations, connection testing, secure password remembering for the current Windows user, password reveal controls and credential presentation while preserving router-login authentication and recovery.
+- Shares the existing live traffic graph and history between Overview and Analytics; adds compact Overview axis presentation while retaining the approved dashboard layout.
+- Checks for firmware and Tailscale releases after a successful router connection and periodically while RouterPilot is running. Manual checks remain available; updates are never installed automatically. Official and Admon community Tailscale channels remain distinct.
+- Reduces transient Overview stale-data warnings with a presentation debounce, improves latest-release navigation, and corrects the ActivityLogHarness dependency configuration.
+- Regression coverage includes authentication recovery, data statistics, Network Health, Port Forwarding, activity filters, client navigation, plugin actions, VPN local coordination and maintenance behavior.
+
+See [`RELEASE-NOTES-v3.0.2.md`](../RELEASE-NOTES-v3.0.2.md) for release preparation details and validation limitations.
+
+## 3.0.1 — AdGuard connection reliability update
+
+- Coordinates GL.iNet RPC session acquisition so concurrent AdGuard consumers await one authentication attempt and safely reuse a valid router session.
+- Treats temporary router-side challenge rejection separately from confirmed login rejection, with bounded automatic recovery and no credential retry storm.
+- Prevents an AdGuard startup state from remaining Pending indefinitely; unavailable and authentication-failure states are explicit.
+- Retains the last successful AdGuard statistics during a temporary connection interruption, clearly marked stale and scoped to the active router.
+- Adds deterministic fixtures for session coordination, transient challenge recovery, credential rejection, router-context cancellation, statistics compatibility and stale-statistics presentation.
+
+RouterPilot continues to use the existing saved router credentials for AdGuard Home installed directly on a GL.iNet router. This release does not assert an AdGuard Home v1.0.2 API breaking change or resolve every possible router-side authentication failure.
+
+See [`release-notes-v3.0.1.md`](../release-notes-v3.0.1.md) for the focused maintenance-release notes.
+
 ## 3.0.0 — Public testing
 
 RouterPilot 3.0 is a new chapter focused on making home-network management understandable. This is a public testing release; capabilities vary by GL.iNet model, firmware, permissions and installed services.

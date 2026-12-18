@@ -551,6 +551,7 @@ namespace RouterPilot.ViewModels
         private int _adGuardStatisticsQueries;
         private int _adGuardStatisticsBlocked;
         private bool _hasAdGuardStatistics;
+        private DateTimeOffset? _adGuardStatisticsLastSuccessUtc;
         private bool _hasCompatibleBlockedHistory;
         private bool? _activitySeriesUsesBlockedHistory;
         private double _adGuardActivityScaleUpperBound;
@@ -616,6 +617,12 @@ namespace RouterPilot.ViewModels
         public Paint AdGuardActivityTooltipBackgroundPaint { get; private set; } = new SolidColorPaint(SKColors.White);
         public bool HasAdGuardQueryHistory => AdGuardQueryHistory.Count > 0;
         public bool HasAdGuardAggregateStatistics => _hasAdGuardStatistics;
+        public DateTimeOffset? AdGuardStatisticsLastSuccessUtc => _adGuardStatisticsLastSuccessUtc;
+        public bool HasStaleAdGuardStatistics =>
+            !IsAdGuardAvailable && _hasAdGuardStatistics && _adGuardStatisticsLastSuccessUtc is not null;
+        public string AdGuardStatisticsFreshnessDisplay => HasStaleAdGuardStatistics
+            ? "Stale • last updated " + _adGuardStatisticsLastSuccessUtc!.Value.LocalDateTime.ToString("HH:mm:ss")
+            : string.Empty;
         public bool HasCompatibleBlockedHistory => _hasCompatibleBlockedHistory;
         public string AdGuardHistoryLimitationText => !HasAdGuardQueryHistory || _hasCompatibleBlockedHistory
             ? string.Empty
@@ -806,6 +813,13 @@ namespace RouterPilot.ViewModels
         public Axis[] NetworkTrafficYAxes { get; }
         public SolidColorPaint NetworkTrafficLegendTextPaint { get; private set; } = new(SKColor.Parse("#475569"));
 
+        // Overview shares Analytics data and X coordinates, with an independent
+        // Y-axis object so compact label styling cannot affect Analytics.
+        public ISeries[] OverviewNetworkTrafficSeries => NetworkTrafficSeries;
+        public Axis[] OverviewNetworkTrafficXAxes => NetworkTrafficXAxes;
+        public Axis[] OverviewNetworkTrafficYAxes { get; }
+        public int OverviewNetworkTrafficSampleCount => DownloadHistory.Count;
+
         private readonly TemperatureDisplayService _temperatureDisplay;
 
         public DashboardViewModel(
@@ -975,6 +989,17 @@ namespace RouterPilot.ViewModels
                     MinLimit = 0
                 }
             };
+            OverviewNetworkTrafficYAxes =
+            [
+                new Axis
+                {
+                    MinLimit = NetworkTrafficYAxes[0].MinLimit,
+                    Labeler = FormatOverviewTrafficScaleLabel,
+                    TextSize = 9,
+                    ForceStepToMin = false
+                }
+            ];
+
             UpdateNetworkTrafficChartTheme();
 
             SparklineXAxes = new Axis[]
@@ -1144,9 +1169,15 @@ namespace RouterPilot.ViewModels
 
         public string AdGuardVersionDisplay => IsAdGuardAvailable ? AdGuardVersion : RouterPilotStatusPresentation.NotAvailable;
         public string AdGuardServiceDisplay => IsAdGuardAvailable ? AdGuardStatusText : RouterPilotStatusPresentation.NotAvailable;
-        public string AdGuardQueriesDisplay => IsAdGuardAvailable ? AdGuardQueries : RouterPilotStatusPresentation.NotAvailable;
-        public string AdGuardBlockedDisplay => IsAdGuardAvailable ? AdGuardBlocked : RouterPilotStatusPresentation.NotAvailable;
-        public string AdGuardBlockRateDisplay => IsAdGuardAvailable ? AdGuardBlockRate : RouterPilotStatusPresentation.NotAvailable;
+        public string AdGuardQueriesDisplay => IsAdGuardAvailable
+            ? AdGuardQueries
+            : HasStaleAdGuardStatistics ? AdGuardQueries + " (stale)" : RouterPilotStatusPresentation.NotAvailable;
+        public string AdGuardBlockedDisplay => IsAdGuardAvailable
+            ? AdGuardBlocked
+            : HasStaleAdGuardStatistics ? AdGuardBlocked + " (stale)" : RouterPilotStatusPresentation.NotAvailable;
+        public string AdGuardBlockRateDisplay => IsAdGuardAvailable
+            ? AdGuardBlockRate
+            : HasStaleAdGuardStatistics ? AdGuardBlockRate + " (stale)" : RouterPilotStatusPresentation.NotAvailable;
         public string AdGuardLiveStatusText => RouterPilotStatusPresentation.Text(
             IsAdGuardAvailable
                 ? RouterPilotStatus.Active
@@ -1157,13 +1188,17 @@ namespace RouterPilot.ViewModels
 
         public string AdGuardAvailabilityMessage => AdGuardAvailability switch
         {
-            AdGuardAvailabilityState.Connecting => "Connecting to AdGuard Home...",
+            AdGuardAvailabilityState.Connecting => HasStaleAdGuardStatistics
+                ? "Reconnecting to AdGuard Home; showing the last statistics observation."
+                : "Connecting to AdGuard Home...",
             AdGuardAvailabilityState.Available => string.Empty,
             AdGuardAvailabilityState.NotConfigured =>
                 "AdGuard Home is not configured. Router monitoring remains active.",
             AdGuardAvailabilityState.AuthenticationFailed =>
                 "AdGuard Home authentication failed. Router monitoring remains active.",
-            _ => "AdGuard Home is unavailable. Router monitoring remains active."
+            _ => HasStaleAdGuardStatistics
+                ? "AdGuard Home is unavailable; showing stale statistics from the last successful refresh."
+                : "AdGuard Home is unavailable. Router monitoring remains active."
         };
 
         public string AdGuardStatusColour =>
@@ -1915,7 +1950,8 @@ namespace RouterPilot.ViewModels
             double peakUploadMbps,
             double averageDownloadMbps,
             double averageUploadMbps,
-            string interfaceName)
+            string interfaceName,
+            DateTimeOffset capturedAtUtc)
         {
             if (Application.Current?.Dispatcher is { } dispatcher &&
                 !dispatcher.CheckAccess())
@@ -1928,7 +1964,8 @@ namespace RouterPilot.ViewModels
                         peakUploadMbps,
                         averageDownloadMbps,
                         averageUploadMbps,
-                        interfaceName));
+                        interfaceName,
+                        capturedAtUtc));
                 return;
             }
 
@@ -1978,6 +2015,11 @@ namespace RouterPilot.ViewModels
                 collection.RemoveAt(0);
             }
         }
+
+        private static string FormatOverviewTrafficScaleLabel(double megabitsPerSecond) =>
+            megabitsPerSecond >= 1d
+                ? $"{megabitsPerSecond:0.#} Mbps"
+                : $"{megabitsPerSecond * 1000d:0} Kbps";
 
         private static string FormatTrafficTimeLabel(double sampleIndex)
         {
@@ -2076,6 +2118,10 @@ namespace RouterPilot.ViewModels
             }
 
             RecordAdGuardSessionStatistics(statistics);
+            _adGuardStatisticsLastSuccessUtc = DateTimeOffset.UtcNow;
+            OnPropertyChanged(nameof(AdGuardStatisticsLastSuccessUtc));
+            OnPropertyChanged(nameof(HasStaleAdGuardStatistics));
+            OnPropertyChanged(nameof(AdGuardStatisticsFreshnessDisplay));
             AdGuardAverageProcessingTimeSeconds = statistics.AverageProcessingTimeSeconds;
             OnPropertyChanged(nameof(AdGuardAverageProcessingTimeSeconds));
             OnPropertyChanged(nameof(AdGuardAverageProcessingMillisecondsDisplay));
@@ -2314,7 +2360,11 @@ namespace RouterPilot.ViewModels
 
             AdGuardQueryHistory.Clear();
             _hasAdGuardStatistics = false;
+            _adGuardStatisticsLastSuccessUtc = null;
             OnPropertyChanged(nameof(HasAdGuardAggregateStatistics));
+            OnPropertyChanged(nameof(AdGuardStatisticsLastSuccessUtc));
+            OnPropertyChanged(nameof(HasStaleAdGuardStatistics));
+            OnPropertyChanged(nameof(AdGuardStatisticsFreshnessDisplay));
             _adGuardStatisticsQueries = 0;
             _adGuardStatisticsBlocked = 0;
             OnPropertyChanged(nameof(AdGuardAllowedQueriesDisplay));
@@ -2461,9 +2511,15 @@ namespace RouterPilot.ViewModels
             NetworkTrafficYAxes[0].LabelsPaint = new SolidColorPaint(text);
             NetworkTrafficYAxes[0].NamePaint = new SolidColorPaint(text);
             NetworkTrafficYAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 1 };
+            OverviewNetworkTrafficXAxes[0].LabelsPaint = new SolidColorPaint(text);
+            OverviewNetworkTrafficYAxes[0].LabelsPaint = new SolidColorPaint(text);
+            OverviewNetworkTrafficYAxes[0].NamePaint = new SolidColorPaint(text);
+            OverviewNetworkTrafficYAxes[0].SeparatorsPaint = new SolidColorPaint(grid) { StrokeThickness = 0.75f };
             OnPropertyChanged(nameof(NetworkTrafficLegendTextPaint));
             OnPropertyChanged(nameof(NetworkTrafficXAxes));
             OnPropertyChanged(nameof(NetworkTrafficYAxes));
+            OnPropertyChanged(nameof(OverviewNetworkTrafficXAxes));
+            OnPropertyChanged(nameof(OverviewNetworkTrafficYAxes));
         }
 
         private void UpdateAdGuardActivityAxes()
@@ -2852,6 +2908,8 @@ namespace RouterPilot.ViewModels
             OnPropertyChanged(nameof(AdGuardQueriesDisplay));
             OnPropertyChanged(nameof(AdGuardBlockedDisplay));
             OnPropertyChanged(nameof(AdGuardBlockRateDisplay));
+            OnPropertyChanged(nameof(HasStaleAdGuardStatistics));
+            OnPropertyChanged(nameof(AdGuardStatisticsFreshnessDisplay));
             OnPropertyChanged(nameof(HasAdGuardSessionData));
             OnPropertyChanged(nameof(AdGuardSessionInsight));
             OnPropertyChanged(nameof(AdGuardLiveStatusText));
