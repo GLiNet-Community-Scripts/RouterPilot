@@ -33,6 +33,7 @@ namespace RouterPilot.Views
             _metricHistoryService = ((App)Application.Current).Services.GetRequiredService<IMetricHistoryService>();
             DataContext = _dashboard;
             DataStatisticsContent.DataContext = _dataStatistics;
+            ApplicationsContent.DataContext = _dataStatistics;
             SpeedTestPanel.DataContext = _speedTestService;
             _speedTestService.PropertyChanged += SpeedTestService_PropertyChanged;
             Unloaded += AnalyticsView_Unloaded;
@@ -47,11 +48,17 @@ namespace RouterPilot.Views
             if (!ReferenceEquals(e.Source, AnalyticsTabs)) return;
 
             UpdateAnalyticsTabVisibility();
-            if (AnalyticsTabs.SelectedIndex == 1)
+            if (AnalyticsTabs.SelectedIndex is 1 or 2)
             {
-                // Selecting this tab is the intentional activation point for the
-                // existing idempotent Data Statistics lazy load.
+                // Both tabs share one idempotent provider and view model. Only the
+                // Applications tab owns the bounded access-state load lifecycle.
                 await _dataStatistics.EnsureLoadedAsync();
+                if (AnalyticsTabs.SelectedIndex != 2)
+                    _dataStatistics.CancelApplicationAccessStateLoad();
+            }
+            else
+            {
+                _dataStatistics.CancelApplicationAccessStateLoad();
             }
         }
 
@@ -59,11 +66,12 @@ namespace RouterPilot.Views
         {
             // The content blocks are kept in their existing views and bindings;
             // inactive blocks are removed from layout instead of leaving blank space.
-            if (OverviewContent is null || DataStatisticsContent is null)
+            if (OverviewContent is null || DataStatisticsContent is null || ApplicationsContent is null)
                 return;
 
             OverviewContent.Visibility = AnalyticsTabs.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
             DataStatisticsContent.Visibility = AnalyticsTabs.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            ApplicationsContent.Visibility = AnalyticsTabs.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void HistoryRange_Click(object sender, RoutedEventArgs e)
@@ -267,6 +275,7 @@ namespace RouterPilot.Views
 
         private void AnalyticsView_Unloaded(object sender, RoutedEventArgs e)
         {
+            _dataStatistics.CancelApplicationAccessStateLoad();
             _speedTestService.PropertyChanged -= SpeedTestService_PropertyChanged;
             Unloaded -= AnalyticsView_Unloaded;
             // Data Statistics is application-owned shared state. The DI
@@ -286,6 +295,23 @@ namespace RouterPilot.Views
                 OpenApplicationTrafficDetails(app.ApplicationId, app.ApplicationName);
         }
 
+        private async void ApplicationProtectionSwitch_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement { DataContext: ApplicationTrafficRow app } ||
+                app.IsBlocked is not bool currentBlocked || app.IsProtectionPending)
+                return;
+
+            bool block = !currentBlocked;
+            string action = block ? "Block" : "Allow";
+            string message = block
+                ? $"Block {app.DisplayName}?\n\nThis changes the router's DPI application rule. Its enforcement scope depends on the router firmware."
+                : $"Allow {app.DisplayName}?\n\nThis removes the router's DPI application block rule. Its enforcement scope depends on the router firmware.";
+            if (MessageBox.Show(message, $"{action} application", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                return;
+
+            await _dataStatistics.ChangeApplicationProtectionAsync(app);
+        }
+
         private void OpenApplicationTrafficDetails(string applicationId, string applicationName)
         {
             if (string.IsNullOrWhiteSpace(applicationId) || string.IsNullOrWhiteSpace(applicationName))
@@ -297,6 +323,16 @@ namespace RouterPilot.Views
             };
             window.ShowDialog();
         }
+
+        private void ApplicationFilter_Checked(object sender, RoutedEventArgs e)
+        {
+            if (sender is FrameworkElement { Tag: string filter } &&
+                !string.Equals(_dataStatistics.SelectedApplicationFilter, filter, StringComparison.Ordinal))
+                _dataStatistics.SelectedApplicationFilter = filter;
+        }
+
+        private async void LoadApplicationAccessStates_Click(object sender, RoutedEventArgs e) =>
+            await _dataStatistics.LoadApplicationAccessStatesAsync();
 
         private async void RefreshApplicationDetail_Click(object sender, RoutedEventArgs e)
         {

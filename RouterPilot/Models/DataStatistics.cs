@@ -1,7 +1,34 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace RouterPilot.Models;
+
+public static class ApplicationProtectionIdentity
+{
+    public static string NormalizeName(string? applicationName) =>
+        string.IsNullOrWhiteSpace(applicationName) ? string.Empty : applicationName.Trim().ToUpperInvariant();
+
+    public static bool MatchesName(string? left, string? right) =>
+        string.Equals(NormalizeName(left), NormalizeName(right), StringComparison.Ordinal);
+}
+
+public sealed class BatchObservableCollection<T> : ObservableCollection<T>
+{
+    public void ReplaceRange(IEnumerable<T> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        CheckReentrancy();
+        Items.Clear();
+        foreach (T item in items)
+            Items.Add(item);
+        OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs(nameof(Count)));
+        OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs("Item[]"));
+        OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+    }
+}
 
 public sealed class DataStatisticsStatus
 {
@@ -21,7 +48,7 @@ public sealed class DataStatisticsSnapshot
     public IReadOnlyList<ApplicationTrafficStat> TopApps { get; init; } = [];
 }
 
-public sealed class ApplicationTrafficStat
+public sealed partial class ApplicationTrafficStat : ObservableObject
 {
     public string ApplicationId { get; init; } = string.Empty;
     public string ApplicationName { get; init; } = string.Empty;
@@ -31,6 +58,21 @@ public sealed class ApplicationTrafficStat
     public long DownloadBytes { get; init; }
     public long TotalBytes { get; init; }
     public IReadOnlyList<ApplicationTrafficPoint> TimeSeries { get; init; } = [];
+    [ObservableProperty] private bool? isBlocked;
+    [ObservableProperty] private ApplicationProtectionStateAvailability protectionStateAvailability = ApplicationProtectionStateAvailability.Awaiting;
+    public long ProtectionStateRevision { get; set; }
+
+    public string ProtectionStateDisplay => (ProtectionStateAvailability, IsBlocked) switch
+    {
+        (_, true) => "Blocked",
+        (_, false) => "Allowed",
+        (ApplicationProtectionStateAvailability.Loading, _) => "Checking…",
+        (ApplicationProtectionStateAvailability.Awaiting, _) => "Not checked",
+        _ => "Unknown"
+    };
+
+    partial void OnIsBlockedChanged(bool? value) => OnPropertyChanged(nameof(ProtectionStateDisplay));
+    partial void OnProtectionStateAvailabilityChanged(ApplicationProtectionStateAvailability value) => OnPropertyChanged(nameof(ProtectionStateDisplay));
 
     public string DisplayName => !string.IsNullOrWhiteSpace(Label)
         ? Label
@@ -55,7 +97,7 @@ public sealed class FullApplicationStatisticsSnapshot
     public IReadOnlyList<ApplicationTrafficRow> Applications { get; init; } = [];
 }
 
-public sealed class ApplicationTrafficRow
+public sealed partial class ApplicationTrafficRow : ObservableObject
 {
     public string ApplicationId { get; init; } = string.Empty;
     public string ApplicationName { get; init; } = string.Empty;
@@ -65,6 +107,39 @@ public sealed class ApplicationTrafficRow
     public long DownloadBytes { get; init; }
     public long TotalBytes { get; init; }
     public long? PacketCount { get; init; }
+
+    // The full-table RPC does not guarantee that this field is present. Null
+    // deliberately means Unknown; missing policy data must never imply Allowed.
+    [ObservableProperty] private bool? isBlocked;
+    [ObservableProperty] private bool isProtectionPending;
+    [ObservableProperty] private ApplicationProtectionStateAvailability protectionStateAvailability = ApplicationProtectionStateAvailability.Awaiting;
+    public long ProtectionStateRevision { get; set; }
+    [ObservableProperty] private string protectionMessage = string.Empty;
+
+    public bool HasKnownProtectionState => IsBlocked.HasValue;
+    public bool IsAllowed => IsBlocked == false;
+    public bool CanChangeProtection => HasKnownProtectionState && !IsProtectionPending;
+    public string ProtectionStateDisplay => (ProtectionStateAvailability, IsBlocked) switch
+    {
+        (_, true) => "Blocked",
+        (_, false) => "Allowed",
+        (ApplicationProtectionStateAvailability.Loading, _) => "Checking…",
+        (ApplicationProtectionStateAvailability.Awaiting, _) => "Not checked",
+        _ => "Unknown"
+    };
+
+    partial void OnIsBlockedChanged(bool? value)
+    {
+        OnPropertyChanged(nameof(HasKnownProtectionState));
+        OnPropertyChanged(nameof(IsAllowed));
+        OnPropertyChanged(nameof(ProtectionStateDisplay));
+        OnPropertyChanged(nameof(CanChangeProtection));
+    }
+
+    partial void OnIsProtectionPendingChanged(bool value) => OnPropertyChanged(nameof(CanChangeProtection));
+
+    partial void OnProtectionStateAvailabilityChanged(ApplicationProtectionStateAvailability value) =>
+        OnPropertyChanged(nameof(ProtectionStateDisplay));
 
     public string DisplayName => !string.IsNullOrWhiteSpace(Label)
         ? Label
@@ -84,9 +159,10 @@ public sealed class FullApplicationStatisticsReadResult
 {
     public FullApplicationStatisticsAvailability Availability { get; init; }
     public FullApplicationStatisticsSnapshot? Snapshot { get; init; }
+    public long ProtectionRevision { get; init; }
 }
 
-public sealed class ApplicationTrafficDetail
+public sealed partial class ApplicationTrafficDetail : ObservableObject
 {
     public string ApplicationId { get; init; } = string.Empty;
     public string ApplicationName { get; init; } = string.Empty;
@@ -95,7 +171,7 @@ public sealed class ApplicationTrafficDetail
     public string Url { get; init; } = string.Empty;
     public string Description { get; init; } = string.Empty;
     public string LogoUrl { get; init; } = string.Empty;
-    public bool? IsBlocked { get; init; }
+    [ObservableProperty] private bool? isBlocked;
     public long? PeriodSeconds { get; init; }
     public long TotalUploadBytes { get; init; }
     public long TotalDownloadBytes { get; init; }
@@ -150,9 +226,11 @@ public enum ApplicationProtectionMutationAvailability
     Succeeded,
     Busy,
     InvalidApplication,
+    StateChanged,
     Unsupported,
     WriteFailed,
-    VerificationFailed
+    VerificationFailed,
+    ContextChanged
 }
 
 public sealed class ApplicationProtectionMutationResult
@@ -165,6 +243,13 @@ public static class ApplicationProtectionVerification
 {
     public static bool Matches(ApplicationTrafficDetail? detail, bool expectedBlocked) =>
         detail is not null && detail.IsBlocked == expectedBlocked;
+
+    public static bool MatchesCurrentState(bool? observedBlocked, bool? expectedBlocked) =>
+        expectedBlocked.HasValue && observedBlocked == expectedBlocked;
+
+    public static bool IsSameRouterContext(DataStatisticsContextStamp captured, string currentProfileId, long currentVersion) =>
+        captured.Version == currentVersion &&
+        string.Equals(captured.RouterProfileId, currentProfileId, StringComparison.Ordinal);
 }
 
 public enum ApplicationTrafficDetailAvailability
@@ -174,10 +259,35 @@ public enum ApplicationTrafficDetailAvailability
     TemporarilyUnavailable
 }
 
+public enum ApplicationProtectionStateAvailability
+{
+    Awaiting,
+    Loading,
+    Available,
+    Unavailable
+}
+
+public sealed class ApplicationProtectionStateReadResult
+{
+    public ApplicationProtectionStateAvailability Availability { get; init; }
+    public bool? IsBlocked { get; init; }
+    public long Revision { get; init; }
+}
+
+public sealed record ApplicationProtectionStateChangedEventArgs(
+    string RouterProfileId,
+    long RouterContextVersion,
+    string ApplicationId,
+    string ApplicationName,
+    bool? IsBlocked,
+    ApplicationProtectionStateAvailability Availability,
+    long Revision);
+
 public sealed class ApplicationTrafficDetailReadResult
 {
     public ApplicationTrafficDetailAvailability Availability { get; init; }
     public ApplicationTrafficDetail? Detail { get; init; }
+    public long ProtectionStateRevision { get; init; }
 }
 
 public enum DataStatisticsAvailability
@@ -230,7 +340,8 @@ public sealed record DataStatisticsCapabilityReadFact(
     DataStatisticsContextStamp Context,
     DataStatisticsStatus? Status,
     DataStatisticsSnapshot? Snapshot,
-    NetworkTrafficSnapshot? TrafficSnapshot)
+    NetworkTrafficSnapshot? TrafficSnapshot,
+    long ProtectionRevision)
 {
     public DataStatisticsAvailability ToLegacyAvailability() => (Support, OperatingState, ReadAvailability) switch
     {

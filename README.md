@@ -10,15 +10,21 @@
 
 RouterPilot is a free and open-source Windows desktop companion for managing and understanding supported GL.iNet home routers and AdGuard Home. It brings live network status, device context, Wi-Fi signal information, traffic analytics and supported management actions into one application.
 
-> **Latest stable release:** [RouterPilot v3.0.2](https://github.com/TCDemo777/RouterPilot/releases/latest). Router models and firmware expose different capabilities; review [known limitations](#compatibility-and-known-limitations).
+> **Latest stable release:** [RouterPilot v3.0.3](https://github.com/TCDemo777/RouterPilot/releases/tag/v3.0.3). Router models and firmware expose different capabilities; review [known limitations](#compatibility-and-known-limitations).
 
-[![Download RouterPilot v3.0.2](https://img.shields.io/badge/Download-RouterPilot%20v3.0.2-2ea44f?style=for-the-badge)](https://github.com/TCDemo777/RouterPilot/releases/latest)
+[![Download RouterPilot v3.0.3](https://img.shields.io/badge/Download-RouterPilot%20v3.0.3-2ea44f?style=for-the-badge)](https://github.com/TCDemo777/RouterPilot/releases/tag/v3.0.3)
 
 **Built with passion. Improved by the community.**
 
+## RouterPilot v3.0.3 — Security, Wi-Fi & Reliability Update
+
+RouterPilot v3.0.3 is the latest stable release. Download the [MSI](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-3.0.3-x64.msi), [portable ZIP](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-v3.0.3-win-x64.zip), and [SHA-256 checksums](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-3.0.3-SHA256.txt) from the [v3.0.3 release page](https://github.com/TCDemo777/RouterPilot/releases/tag/v3.0.3). See the [canonical v3.0.3 release notes](docs/release-notes/v3.0.3.md) for features, validation scope and known limitations.
+
+Highlights include optional PassLock privacy controls, corrected independent AdGuard Home authentication, staged wireless network editing and QR sharing, clearer radio and CPU telemetry, and a reorganized Analytics Applications view. Hardware and firmware support varies; see the release notes before relying on a particular capability.
+
 ## RouterPilot v3.0.2 — Reliability and Quality of Life Update
 
-RouterPilot v3.0.2 brings improved AdGuard credential handling, a shared live traffic graph on Overview and Analytics, automatic firmware and Tailscale update checks, and reliability refinements. See [v3.0.2 release notes](RELEASE-NOTES-v3.0.2.md) for details.
+RouterPilot v3.0.2 brings improved AdGuard credential handling, a shared live traffic graph on Overview and Analytics, automatic firmware and Tailscale update checks, and reliability refinements. See [v3.0.2 release notes](docs/release-notes/v3.0.2.md) for details.
 
 ### AdGuard Home
 
@@ -49,7 +55,7 @@ RouterPilot v3.0.2 brings improved AdGuard credential handling, a shared live tr
 
 The prepared v3.0.1 maintenance release improves reliability for AdGuard Home hosted directly on GL.iNet routers. It coordinates router authentication, avoids overlapping login attempts, recovers from temporary router-side challenge rejection with bounded retries, prevents indefinite Pending status, and preserves clearly labelled stale statistics during a temporary interruption.
 
-It continues to use the existing saved router credentials. It does not add mandatory separate AdGuard credentials, claim an AdGuard Home v1.0.2 API break, or guarantee recovery from every router-side authentication failure. See the [v3.0.1 release notes](release-notes-v3.0.1.md) for the focused scope and limitations.
+It continues to use the existing saved router credentials. It does not add mandatory separate AdGuard credentials, claim an AdGuard Home v1.0.2 API break, or guarantee recovery from every router-side authentication failure. See the [v3.0.1 release notes](docs/release-notes/v3.0.1.md) for the focused scope and limitations.
 
 ## What's new in RouterPilot 3.0.0
 
@@ -98,7 +104,7 @@ Version 3.0 is a major refinement of RouterPilot's network-management experience
 - Added deterministic regression coverage for current device counts, wired/wireless/unknown attachment, offline presence, DHCP names, GL.iNet/OpenWrt forwarding discovery and independent package-index/inventory states.
 - Exact compatibility with the original Flint 2 / GL-MT6000 GL.iNet v4.9.1-op25 report remains unverified on that firmware/configuration.
 
-See the [v3.0.0 release notes](release-notes-v3.0.0.md) for complete details, download filenames and checksums.
+See the [v3.0.0 release notes](docs/release-notes/v3.0.0.md) for complete details, download filenames and checksums.
 
 ### Screenshots
 
@@ -106,20 +112,21 @@ No sanitized v3.0 runtime screenshot files are currently available in this check
 
 ## Downloads
 
-RouterPilot v3.0.2 is available from the [latest stable release](https://github.com/TCDemo777/RouterPilot/releases/latest). Verify the downloaded MSI or ZIP with the checksum file before installing or extracting it.
+RouterPilot v3.0.3 is available from the [latest stable release](https://github.com/TCDemo777/RouterPilot/releases/latest). Verify the downloaded MSI or ZIP with the checksum file before installing or extracting it.
 
-Direct downloads:
+- [RouterPilot-3.0.3-x64.msi](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-3.0.3-x64.msi) — Windows Installer package.
+- [RouterPilot-v3.0.3-win-x64.zip](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-v3.0.3-win-x64.zip) — self-contained portable application.
+- [RouterPilot-3.0.3-SHA256.txt](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-3.0.3-SHA256.txt) — SHA-256 checksums for both binaries.
+- [RELEASE-NOTES-v3.0.3.md](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RELEASE-NOTES-v3.0.3.md) — standalone release notes.
 
-- [RouterPilot-3.0.2-x64.msi](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.2/RouterPilot-3.0.2-x64.msi) — Windows Installer package.
-- [RouterPilot-v3.0.2-win-x64.zip](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.2/RouterPilot-v3.0.2-win-x64.zip) — self-contained portable application.
-- [RouterPilot-3.0.2-SHA256.txt](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.2/RouterPilot-3.0.2-SHA256.txt) — SHA-256 checksums for both binaries.
+The [v3.0.2 release](https://github.com/TCDemo777/RouterPilot/releases/tag/v3.0.2) and its historical assets remain available.
 
-See the [v3.0.0 release notes](release-notes-v3.0.0.md) for feature details and the testing scope.
+See the [v3.0.0 release notes](docs/release-notes/v3.0.0.md) for feature details and the testing scope.
 
 ## Install and get started
 
-1. Download the [MSI installer](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.2/RouterPilot-3.0.2-x64.msi) or [portable ZIP](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.2/RouterPilot-v3.0.2-win-x64.zip).
-2. Verify the download against [RouterPilot-3.0.2-SHA256.txt](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.2/RouterPilot-3.0.2-SHA256.txt).
+1. Download the [MSI installer](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-3.0.3-x64.msi) or [portable ZIP](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-v3.0.3-win-x64.zip).
+2. Verify the download against [RouterPilot-3.0.3-SHA256.txt](https://github.com/TCDemo777/RouterPilot/releases/download/v3.0.3/RouterPilot-3.0.3-SHA256.txt).
 3. Install the MSI, or extract the complete portable ZIP to a user-writable folder.
 4. Start RouterPilot and add a router using its address, SSH username and password.
 5. Enable secure password remembering if you want RouterPilot to reconnect on startup.

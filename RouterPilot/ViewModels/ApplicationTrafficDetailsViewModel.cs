@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Data;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -21,6 +22,8 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
     private readonly DataStatisticsService _service;
     private readonly ClientInventoryState _inventory;
     private readonly ClientProfileService _profiles;
+    private readonly IActiveRouterContext _activeRouter;
+    private readonly DataStatisticsContextStamp _contextAtOpen;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private readonly string _applicationId;
@@ -44,22 +47,38 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
     public string Label => string.IsNullOrWhiteSpace(Detail?.Label) ? _applicationName : Detail.Label;
     public string ApplicationName => _applicationName;
     public bool IsProtectionBlocked => Detail?.IsBlocked == true;
-    public string ProtectionState => Detail is null ? "Protection unavailable" : IsProtectionBlocked ? "Blocked" : "Not blocked";
-    public string ProtectionActionText => IsProtectionBlocked ? "Unblock application" : "Block application";
-    public bool CanChangeProtection => !_disposed && !IsLoading && !IsMutatingProtection && Detail is not null && !string.IsNullOrWhiteSpace(Detail.ApplicationName);
+    public bool IsProtectionAllowed => Detail?.IsBlocked == false;
+    public bool HasKnownProtectionState => Detail?.IsBlocked.HasValue == true;
+    public string ProtectionState => Detail?.IsBlocked switch
+    {
+        true => "Blocked",
+        false => "Allowed",
+        _ => "Status unknown"
+    };
+    public string ProtectionActionText => Detail?.IsBlocked switch
+    {
+        true => "Unblock application",
+        false => "Block application",
+        _ => "Control unavailable"
+    };
+    public bool CanChangeProtection => !_disposed && IsCurrentContext() && !IsLoading && !IsMutatingProtection &&
+        Detail?.IsBlocked.HasValue == true && !string.IsNullOrWhiteSpace(Detail.ApplicationName);
     public string Period => Detail?.PeriodSeconds switch { 3600 => "Past Hour", 86400 => "Past Day", > 0 => $"Current period ({TimeSpan.FromSeconds(Detail.PeriodSeconds.Value):g})", _ => "Current period unavailable" };
     public string Download => Detail is null ? "—" : DataStatisticsViewModel.FormatBytes(Detail.TotalDownloadBytes);
     public string Upload => Detail is null ? "—" : DataStatisticsViewModel.FormatBytes(Detail.TotalUploadBytes);
     public string Total => Detail is null ? "—" : DataStatisticsViewModel.FormatBytes(Detail.TotalBytes);
 
     public ApplicationTrafficDetailsViewModel(DataStatisticsService service, ClientInventoryState inventory,
-        ClientProfileService profiles, string applicationId, string applicationName)
+        ClientProfileService profiles, IActiveRouterContext activeRouter, string applicationId, string applicationName)
     {
         _service = service;
         _inventory = inventory;
         _profiles = profiles;
+        _activeRouter = activeRouter;
+        _contextAtOpen = new DataStatisticsContextStamp(activeRouter.CurrentProfileId, activeRouter.Version);
         _applicationId = applicationId;
         _applicationName = applicationName;
+        _service.ApplicationProtectionStateChanged += ApplicationProtectionStateChanged;
         DevicesView = CollectionViewSource.GetDefaultView(Devices);
         DevicesView.SortDescriptions.Add(new SortDescription(nameof(ApplicationTrafficDeviceRow.TotalBytes), ListSortDirection.Descending));
         DevicesView.Filter = item => item is ApplicationTrafficDeviceRow row && Matches(row);
@@ -76,10 +95,21 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
         if (_disposed || !await _gate.WaitAsync(0)) return;
         try
         {
+            if (!IsCurrentContext())
+            {
+                ClearDetail("The active router changed. Close this window and open the application again.");
+                return;
+            }
             IsLoading = true;
             StatusMessage = "Loading application traffic…";
             RefreshCommand.NotifyCanExecuteChanged();
-            ApplicationTrafficDetailReadResult result = await _service.ReadApplicationDetailAsync(_applicationId, _applicationName, _lifetime.Token);
+            ApplicationTrafficDetailReadResult result = await _service.ReadApplicationDetailAsync(
+                _applicationId, _applicationName, _lifetime.Token, _contextAtOpen);
+            if (!IsCurrentContext())
+            {
+                ClearDetail("The active router changed. Close this window and open the application again.");
+                return;
+            }
             if (result.Availability != ApplicationTrafficDetailAvailability.Available || result.Detail is null)
             {
                 StatusMessage = result.Availability == ApplicationTrafficDetailAvailability.Unsupported
@@ -112,7 +142,12 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
             IsMutatingProtection = true;
             StatusMessage = "Updating application protection…";
             ApplicationProtectionMutationResult result = await _service.SetApplicationContentProtectionAsync(
-                _applicationId, Detail.ApplicationName, blocked, _lifetime.Token);
+                _applicationId, Detail.ApplicationName, blocked, Detail.IsBlocked, _lifetime.Token, _contextAtOpen);
+            if (!IsCurrentContext())
+            {
+                ClearDetail("The active router changed. Close this window and open the application again.");
+                return;
+            }
             switch (result.Availability)
             {
                 case ApplicationProtectionMutationAvailability.Succeeded when result.VerifiedDetail is not null:
@@ -127,6 +162,12 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
                     break;
                 case ApplicationProtectionMutationAvailability.InvalidApplication:
                     StatusMessage = "Application protection is unavailable for this application.";
+                    break;
+                case ApplicationProtectionMutationAvailability.StateChanged:
+                    StatusMessage = "The application protection state changed. Refresh details before trying again.";
+                    break;
+                case ApplicationProtectionMutationAvailability.ContextChanged:
+                    StatusMessage = "The active router changed. Refresh the application details before making another change.";
                     break;
                 default:
                     StatusMessage = "Unable to update application protection. Check the router connection and try again.";
@@ -158,9 +199,56 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
         OnPropertyChanged(nameof(Upload));
         OnPropertyChanged(nameof(Total));
         OnPropertyChanged(nameof(IsProtectionBlocked));
+        OnPropertyChanged(nameof(IsProtectionAllowed));
+        OnPropertyChanged(nameof(HasKnownProtectionState));
         OnPropertyChanged(nameof(ProtectionState));
         OnPropertyChanged(nameof(ProtectionActionText));
         OnPropertyChanged(nameof(CanChangeProtection));
+    }
+
+    private void ApplicationProtectionStateChanged(object? sender, ApplicationProtectionStateChangedEventArgs e)
+    {
+        void Apply()
+        {
+            if (_disposed || Detail is null || !_service.IsCurrentRouterContext(e.RouterProfileId, e.RouterContextVersion) ||
+                !ApplicationProtectionIdentity.MatchesName(Detail.ApplicationName, e.ApplicationName))
+                return;
+            Detail.IsBlocked = e.IsBlocked;
+            OnPropertyChanged(nameof(IsProtectionBlocked));
+            OnPropertyChanged(nameof(IsProtectionAllowed));
+            OnPropertyChanged(nameof(HasKnownProtectionState));
+            OnPropertyChanged(nameof(ProtectionState));
+            OnPropertyChanged(nameof(ProtectionActionText));
+            OnPropertyChanged(nameof(CanChangeProtection));
+        }
+
+        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+            _ = dispatcher.BeginInvoke((Action)Apply);
+        else
+            Apply();
+    }
+
+    private bool IsCurrentContext() => _service.IsCurrentRouterContext(_contextAtOpen.RouterProfileId, _contextAtOpen.Version);
+
+    private void ClearDetail(string message)
+    {
+        Detail = null;
+        Devices.Clear();
+        TrafficSeries = [];
+        StatusMessage = message;
+        OnPropertyChanged(nameof(TrafficSeries));
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(Period));
+        OnPropertyChanged(nameof(Download));
+        OnPropertyChanged(nameof(Upload));
+        OnPropertyChanged(nameof(Total));
+        OnPropertyChanged(nameof(IsProtectionBlocked));
+        OnPropertyChanged(nameof(IsProtectionAllowed));
+        OnPropertyChanged(nameof(HasKnownProtectionState));
+        OnPropertyChanged(nameof(ProtectionState));
+        OnPropertyChanged(nameof(ProtectionActionText));
+        OnPropertyChanged(nameof(CanChangeProtection));
+        NotifyRowsChanged();
     }
 
     private ApplicationTrafficDeviceRow Project(ApplicationDeviceTraffic device, IReadOnlyDictionary<string, ClientProfile> profiles)
@@ -209,5 +297,13 @@ public sealed partial class ApplicationTrafficDetailsViewModel : ObservableObjec
     }
     private void NotifyRowsChanged() { OnPropertyChanged(nameof(HasDevices)); OnPropertyChanged(nameof(HasNoDevices)); }
     private static string FormatTime(double seconds) { try { return DateTimeOffset.FromUnixTimeSeconds((long)seconds).LocalDateTime.ToString("t"); } catch { return string.Empty; } }
-    public void Dispose() { if (_disposed) return; _disposed = true; _lifetime.Cancel(); _lifetime.Dispose(); _gate.Dispose(); }
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _service.ApplicationProtectionStateChanged -= ApplicationProtectionStateChanged;
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        _gate.Dispose();
+    }
 }
