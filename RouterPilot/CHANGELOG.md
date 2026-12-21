@@ -1,5 +1,99 @@
 # RouterPilot Changelog
 
+## Development validation — firmware branch awareness and router identity isolation
+
+- Adds About page visual refinements with a centred decorative rendering area and reduced-motion support. The existing fundraising panel and About-page workflows remain unchanged.
+- Improves decorative rendering lifecycle, interaction pass-through, resource cleanup and bounded animation performance.
+- Refines decorative rendering with varied vector shapes, particle limits and gradual visual transitions.
+- Corrects Analytics Applications chart rendering: responsive plot height, bounded major ticks, theme-aware legend/axis/tooltip paints and subtle major gridlines now prevent the compressed, unreadable traffic plot while preserving reporting data and periods.
+- Suspends v3.0.6 publication pending owner review of two community-reported firmware defects.
+- Prevents a numerically newer public-catalog release from being recommended across a confirmed firmware branch. RouterPilot now requires matching explicit branch metadata and reports an unconfirmed branch instead of making an unverified recommendation.
+- Excludes partner firmware images from generic model recommendations and retains the router's own read-only firmware response as the primary source.
+- Associates firmware result, notification and persisted cache state with the saved router profile rather than the management IP address. Router switches clear the visible result immediately, retain valid same-profile cache only, and discard late responses from the previous router context.
+- Adds deterministic coverage for stable, OP25, partner, ambiguous-branch and profile-isolation firmware cases. Final automated validation and owner acceptance remain pending.
+- Refines the Router Firmware presentation with compact, accessible branch badges: Stable Release, OP25, Beta, Snapshot, Unknown Branch and neutral preserved identifiers. Badges expose the original detected identifier by tooltip and do not alter recommendation behaviour.
+- Extends the same profile-scoped firmware summary to the main Overview System Monitor and Router & System Overview, including compact branch badges and navigation to the dedicated Firmware tab without additional firmware checks or caches.
+
+## 3.0.6 — Enhanced Privacy & Access Control
+
+- Expands PassLock with nine independently configurable policies: Analytics Applications; DNS & Protection Blocked Services, Schedules and Settings; Router & System SQM; Maintenance AdGuard Home and Tailscale; Devices; and main Settings.
+- Strengthens the shared-session authentication lifecycle and protected-content gating across cached and restored navigation, global search, Known Devices and direct client-detail routes. Settings and Devices now conceal protected content after relock and dismiss protected client-detail windows.
+- Corrects the secure Settings save boundary so all nine newer policy values persist, restore correctly and update the active policy after authorised save operations.
+- Replaces the fundraising regression harness's historical fixed balance with deterministic aggregate, timestamp, cooldown, manual-refresh, correction/refund and offline-fallback fixtures.
+- Improves the About-page Flint 4 Development Fund experience with activation and cached-view refresh, a five-minute automatic cooldown, non-overlapping manual refresh, clear retrieval/fallback state and retention of the last confirmed figures during failures.
+- Validation completed with 529 PassLock checks and the AdGuard Maintenance, Client Navigation, Wi-Fi Radio and Data Statistics / Analytics harnesses. Owner acceptance completed for PassLock (21/21) and fundraising (10/10).
+
+See [`v3.0.6 release notes`](../docs/release-notes/v3.0.6.md) for release scope and validation details.
+
+## Development validation — PassLock navigation and relock protection
+
+- Fundraising reliability validation replaces the historical fixed-balance fixture with deterministic aggregate, timestamp, cooldown, manual-refresh, correction/refund and offline-fallback coverage. The About page now presents the latest bundled approved fallback immediately, refreshes on activation or cached return with a five-minute cooldown, and provides a non-overlapping manual refresh control. The published aggregate endpoint was verified at $133.88 USD against the $425 target; owner acceptance is complete.
+- Corrects a production Settings Save defect where the secure PassLock command boundary copied only the original policies and discarded the nine newer policy values. The complete staged-save, persistence, restart, active-policy and authorized-disable workflow is now regression-tested for every new option.
+- Stages 5A and 5B completed: the corrected Settings workflow passed 529 PassLock checks, Client Navigation regression validation, canonical development build and owner live acceptance for policy persistence and authentication behavior.
+- Adds nine independently configurable PassLock policies for Analytics Applications; DNS & Protection Blocked Services, Schedules and Settings; Router & System SQM; Maintenance AdGuard Home and Tailscale; Devices; and main RouterPilot Settings.
+- Extends the shared-session authorization lifecycle across protected navigation, including cached and restored tabs, programmatic destinations, global search, Known Devices and direct client-detail routes.
+- Gates protected WPF content until authorization completes, corrects the Known Devices direct-detail navigation bypass, and keeps protected content concealed following cancellation or failed authentication.
+- Adds full main Settings and Devices relock concealment, including protected draft discard, focus removal, Devices refresh deactivation and automatic dismissal of protected client-detail windows.
+- Automated validation: PassLock harness 457 checks passed; Client Navigation, Wi-Fi Radio and Data Statistics harnesses passed; application compilation and XAML compilation passed with zero warnings or errors; `git diff --check` passed.
+- Owner acceptance completed: PassLock 21/21 and fundraising 10/10 live checks confirmed.
+
+## Community update — Flint 4 Development Fund
+
+The Flint 4 Development Fund has received another generous contribution, bringing the total to $133.88 — an incredible 31.5% of the $425 target!
+
+As a solo developer, I'm genuinely grateful for the support RouterPilot has received. Having dedicated Flint 4 hardware will make a real difference to future development and compatibility testing.
+
+A huge thank-you to everyone who has contributed so far.
+
+Built with passion. Improved by the community.
+
+## 3.0.5 — Refinement and Visual Consistency Update
+
+### User interface and experience
+
+- Refines shared layout, typography, spacing, alignment and action presentation in the affected DNS & Protection, Analytics and About experiences.
+- Reuses the established theme-aware segmented Enable/Disable selector styling where applicable, while preserving existing staged settings, commands and confirmation safeguards.
+- Improves long-value handling with constrained layouts, text trimming and full-value tooltips, and retains responsive scrolling where a smaller window cannot fit all content.
+- Improves light and dark theme consistency for the updated controls, status presentation and support content.
+
+### DNS & Protection
+
+- Redesigns blocklist entries into a compact two-line layout with stable metadata and management actions.
+- Trims long subscription URLs safely, retains full URL tooltips and provides a Copy URL context action without allowing URLs to displace adjacent controls.
+- Clarifies enabled and disabled presentation, rule counts and readable culture-aware update timestamps while keeping missing, invalid and zone-less source values explicit.
+- Retains existing AdGuard Home communication, rule-count semantics, confirmation flows, refresh behaviour and destructive-action safeguards.
+
+### Flint 4 Development Fund
+
+- Adds an optional About-page Flint 4 Development Fund with a native, theme-aware thermometer-style progress indicator and existing Buy Me a Coffee support link.
+- Establishes a **$425.00 USD** target for dedicated Flint 4 development and testing hardware, beginning with the confirmed aggregate balance of **$70.00 USD** (**16.5%** funded; **$355.00** remaining).
+- Uses a bundled confirmed snapshot for immediate first-launch and offline display, with a newer valid public aggregate snapshot and locally cached valid snapshot able to replace it without double-counting contributions.
+- Keeps fundraising support entirely optional and recognises feedback, testing and suggestions as equally valuable ways to support RouterPilot.
+
+### About page and project information
+
+- Refines About-page support content, fundraising hierarchy and project presentation.
+- Updates developer-facing wording to reflect RouterPilot as independently developed and maintained by a solo developer, supported by its community.
+- Uses the application’s authoritative version information for the updated About presentation and release metadata.
+
+### Stability and reliability
+
+- Clarifies the Debug startup message when another RouterPilot executable already owns the shared single-instance mutex. The protection remains intact and users are directed to close the existing window or use its tray Exit command before starting another build.
+- Adds regression coverage for blocklist presentation values, fundraising snapshot validation and selection of the newest valid confirmed fundraising state.
+- Validated with the canonical development launcher, Release build and existing regression harnesses. Normal-profile visual acceptance remains a final owner check.
+
+See [`v3.0.5 release notes`](../docs/release-notes/v3.0.5.md) for scope and validation limitations.
+
+## 3.0.4 — Wi-Fi visibility and usability update
+
+- Adds colour-coded Main, Guest, IoT and Unknown network role badges across Wi-Fi Overview and Wireless Networks. Roles come from router configuration, not SSID names.
+- Separates connected-client distribution by frequency and network role, with deduplication, unknown classifications and stale/unavailable data messaging.
+- Uses existing device inventory names in Wi-Fi recommendations and opens matching client details when a reliable identity is available.
+- Adds network tooltips and clipboard actions for available SSID, role, frequency, channel, security and a non-sensitive summary. Passwords and authentication credentials are excluded.
+- Reuses existing router data and refresh paths without extra polling, router queries or configuration writes.
+
+See [`v3.0.4 release notes`](../docs/release-notes/v3.0.4.md) for details.
+
 ## 3.0.3 — Security, Wi-Fi & Reliability Update
 
 - Adds optional shared-PIN PassLock protection for Wireless Networks, VPN and Port Forwarding, with Privacy & Security protected automatically while PassLock is enabled.
@@ -938,3 +1032,13 @@ Version 1.4.0 is a reliability, performance and multi-network compatibility rele
 - Initial WPF project.
 - Base project files.
 - Repository attributes and ignore rules.
+
+## Community update — Flint 4 Development Fund
+
+The Flint 4 Development Fund has received another generous contribution, bringing the total to $133.88 — an incredible 31.5% of the $425 target!
+
+As a solo developer, I'm genuinely grateful for the support RouterPilot has received. Having dedicated Flint 4 hardware will make a real difference to future development and compatibility testing.
+
+A huge thank-you to everyone who has contributed so far.
+
+Built with passion. Improved by the community.

@@ -21,9 +21,14 @@ namespace RouterPilot.Views
         private bool _isActive;
         private bool _liveQueryFeedEnabled = true;
         private readonly DispatcherTimer _queryFeedTimer;
-        public ProtectionView()
+        private readonly Func<PassLockArea, string, bool>? _authorizeArea;
+        private readonly PassLockService _passLock;
+        private int _lastAllowedTabIndex;
+        public ProtectionView(Func<PassLockArea, string, bool>? authorizeArea = null)
         {
             InitializeComponent();
+            _authorizeArea = authorizeArea;
+            _passLock = ((App)Application.Current).Services.GetRequiredService<PassLockService>();
             _viewModel = ((App)Application.Current).Services
                 .GetRequiredService<ProtectionViewModel>();
             DataContext = _viewModel;
@@ -34,6 +39,7 @@ namespace RouterPilot.Views
             Loaded += ProtectionView_Loaded;
             Unloaded += ProtectionView_Unloaded;
             IsVisibleChanged += ProtectionView_IsVisibleChanged;
+            _passLock.Locked += PassLock_Locked;
         }
         private async void ProtectionView_Loaded(object sender, RoutedEventArgs e)
         {
@@ -45,6 +51,13 @@ namespace RouterPilot.Views
             await ActivateAsync();
         }
         private void ProtectionView_Unloaded(object sender, RoutedEventArgs e) => Deactivate();
+
+        private void PassLock_Locked(object? sender, EventArgs e)
+        {
+            void Conceal() { BlockedServicesScrollViewer.Visibility = SchedulesScrollViewer.Visibility = SettingsScrollViewer.Visibility = Visibility.Collapsed; }
+            if (Dispatcher.CheckAccess()) Conceal();
+            else _ = Dispatcher.BeginInvoke(Conceal);
+        }
 
         private async void ProtectionView_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
@@ -104,6 +117,23 @@ namespace RouterPilot.Views
         private void ProtectionTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!ReferenceEquals(e.Source, ProtectionTabs)) return;
+            PassLockArea? area = ProtectionTabs.SelectedIndex switch
+            {
+                3 => PassLockArea.DnsBlockedServices,
+                4 => PassLockArea.DnsSchedules,
+                5 => PassLockArea.DnsSettings,
+                _ => null
+            };
+            if (area is not null)
+                SetProtectedContentVisible(area.Value, false);
+            if (area is PassLockArea requested && _authorizeArea is not null && !_authorizeArea(requested, ProtectionTabs.SelectedItem is TabItem tab ? $"DNS & Protection {tab.Header}" : "DNS & Protection"))
+            {
+                ProtectionTabs.SelectedIndex = _lastAllowedTabIndex;
+                return;
+            }
+            _lastAllowedTabIndex = ProtectionTabs.SelectedIndex;
+            if (area is not null)
+                SetProtectedContentVisible(area.Value, true);
 
             ScrollViewer? selected = ProtectionTabs.SelectedIndex switch
             {
@@ -124,6 +154,17 @@ namespace RouterPilot.Views
             // this runs only for a direct tab selection, never for data updates.
             if (selected is not null)
                 _ = Dispatcher.BeginInvoke(selected.ScrollToTop, DispatcherPriority.Loaded);
+        }
+
+        private void SetProtectedContentVisible(PassLockArea area, bool visible)
+        {
+            Visibility value = visible ? Visibility.Visible : Visibility.Collapsed;
+            switch (area)
+            {
+                case PassLockArea.DnsBlockedServices: BlockedServicesScrollViewer.Visibility = value; break;
+                case PassLockArea.DnsSchedules: SchedulesScrollViewer.Visibility = value; break;
+                case PassLockArea.DnsSettings: SettingsScrollViewer.Visibility = value; break;
+            }
         }
 
         private void FilteringTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -326,6 +367,69 @@ namespace RouterPilot.Views
             if (sender is not FrameworkElement { Tag: AdGuardBlocklist blocklist }) return;
             BlocklistEditorDialog.Show(Window.GetWindow(this), "Edit blocklist", blocklist,
                 draft => _viewModel.EditBlocklistAsync(blocklist, draft));
+        }
+
+        private void BlocklistToggleSwitch_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement { Tag: AdGuardBlocklist blocklist })
+                return;
+
+            // The shared switch is bound one-way to the confirmed AdGuard Home state.
+            // It therefore cannot write during initial binding or refresh, and a failed
+            // operation continues to display the last state the service confirmed.
+            if (_viewModel.ControlsEnabled && _viewModel.ToggleBlocklistCommand.CanExecute(blocklist))
+                _viewModel.ToggleBlocklistCommand.Execute(blocklist);
+        }
+
+        private void BlocklistManagementRow_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (sender is not Grid layout ||
+                FindDescendant<StackPanel>(layout, "BlocklistActionGroup") is not { } actions ||
+                FindDescendant<Grid>(layout, "BlocklistMetadataGroup") is not { } metadata)
+                return;
+
+            // Measure the complete action group, rather than relying on a fixed row width.
+            // At compact widths it moves below the metadata as a single unit, so the selector
+            // and destructive action remain fully visible together.
+            double requiredInlineWidth = actions.DesiredSize.Width + Math.Min(metadata.DesiredSize.Width, 300) + 12;
+            bool stackActions = layout.ActualWidth < requiredInlineWidth;
+            bool alreadyStacked = Grid.GetRow(actions) == 1;
+            if (stackActions == alreadyStacked) return;
+
+            if (stackActions)
+            {
+                Grid.SetColumnSpan(metadata, 2);
+                metadata.Margin = new Thickness(0);
+                Grid.SetRow(actions, 1);
+                Grid.SetColumn(actions, 0);
+                Grid.SetColumnSpan(actions, 2);
+                actions.Margin = new Thickness(0, 8, 0, 0);
+                actions.HorizontalAlignment = HorizontalAlignment.Right;
+            }
+            else
+            {
+                Grid.SetColumnSpan(metadata, 1);
+                metadata.Margin = new Thickness(0, 0, 12, 0);
+                Grid.SetRow(actions, 0);
+                Grid.SetColumn(actions, 1);
+                Grid.SetColumnSpan(actions, 1);
+                actions.Margin = new Thickness(0);
+                actions.HorizontalAlignment = HorizontalAlignment.Left;
+            }
+        }
+
+        private void CopyBlocklistUrl_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not MenuItem { Tag: string url } || string.IsNullOrWhiteSpace(url)) return;
+
+            try
+            {
+                Clipboard.SetText(url);
+            }
+            catch (Exception exception) when (exception is System.Runtime.InteropServices.ExternalException or InvalidOperationException)
+            {
+                MessageBox.Show("The blocklist URL could not be copied. Try again.", "Copy blocklist URL", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         private async void RemoveBlocklist_Click(object sender, RoutedEventArgs e)

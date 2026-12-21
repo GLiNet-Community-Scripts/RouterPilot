@@ -38,6 +38,7 @@ namespace RouterPilot.Views
         private DashboardViewModel? _portForwardRulesOwner;
         private DashboardViewModel? _wifiPresentationOwner;
         private bool _wifiInventorySubscribed;
+        private int _wifiConfigurationRefreshRunning;
         private bool _maintenanceInProgress;
         private string _portForwardStateFilter = "All rules";
         private string _portForwardSourceFilter = "All sources";
@@ -267,10 +268,19 @@ namespace RouterPilot.Views
 
         private void RefreshWifiConfigurationPresentation()
         {
-            if (DataContext is not DashboardViewModel dashboard || dashboard.WifiConfigurationSnapshot is not { } snapshot ||
-                !snapshot.IsForContext(_activeRouterContext.CurrentProfileId, _activeRouterContext.Version)) return;
+            if (DataContext is not DashboardViewModel dashboard) return;
+            if (dashboard.WifiConfigurationSnapshot is not { } snapshot ||
+                !snapshot.IsForContext(_activeRouterContext.CurrentProfileId, _activeRouterContext.Version))
+            {
+                foreach (WifiRadioInfo network in dashboard.WifiNetworks)
+                    network.NetworkRole = WifiNetworkRole.Unknown;
+                dashboard.RefreshWifiClientDistribution();
+                return;
+            }
 
+            WifiConfigurationTelemetryProjection.ApplyNetworkRoles(snapshot, dashboard.WifiNetworks.ToArray());
             WifiConfigurationSnapshot enriched = WifiConfigurationTelemetryProjection.Apply(snapshot, dashboard.WifiNetworks.ToArray());
+            dashboard.RefreshWifiClientDistribution();
             bool changed = snapshot.Interfaces.Count != enriched.Interfaces.Count ||
                 snapshot.Interfaces.Zip(enriched.Interfaces).Any(pair =>
                     pair.First.ConnectedDeviceCount != pair.Second.ConnectedDeviceCount ||
@@ -622,11 +632,24 @@ namespace RouterPilot.Views
             bool showWifiRadios = showWifi && WifiTabs.SelectedIndex == 2;
             bool showNetworkOverview = !showMap && !showWifi && !showDhcp && !showPortForward;
 
-            if (showWifiNetworks || showWifiRadios)
+            if (showWifiNetworks || showWifiRadios ||
+                (showWifiOverview && NeedsWifiRoleConfiguration(DataContext as DashboardViewModel)))
                 _ = RefreshWifiConfigurationAsync();
 
             if (DataContext is DashboardViewModel wifiDashboard)
+            {
+                WifiConfigurationSnapshot? configuration = wifiDashboard.WifiConfigurationSnapshot;
+                if (configuration is not null && configuration.IsForContext(
+                        _activeRouterContext.CurrentProfileId, _activeRouterContext.Version))
+                    WifiConfigurationTelemetryProjection.ApplyNetworkRoles(configuration, wifiDashboard.WifiNetworks);
+                else
+                    foreach (WifiRadioInfo network in wifiDashboard.WifiNetworks)
+                        network.NetworkRole = WifiNetworkRole.Unknown;
+
+                wifiDashboard.RefreshWifiClientDistribution();
+
                 WifiRadioCards.ItemsSource = showWifiOverview ? wifiDashboard.ActiveWifiNetworks : wifiDashboard.WifiNetworks;
+            }
 
             NetworkTabs.Visibility = showWifi ? Visibility.Collapsed : Visibility.Visible;
             WifiTabs.Visibility = showWifi ? Visibility.Visible : Visibility.Collapsed;
@@ -651,6 +674,7 @@ namespace RouterPilot.Views
         private async Task RefreshWifiConfigurationAsync()
         {
             if (DataContext is not DashboardViewModel dashboard) return;
+            if (Interlocked.Exchange(ref _wifiConfigurationRefreshRunning, 1) != 0) return;
             try
             {
                 WifiConfigurationSnapshot snapshot = await _wifiConfigurationDiscovery.GetSnapshotAsync();
@@ -660,6 +684,15 @@ namespace RouterPilot.Views
                     current.WifiConfigurationSnapshot = snapshot;
             }
             catch (OperationCanceledException) { }
+            finally { Volatile.Write(ref _wifiConfigurationRefreshRunning, 0); }
+        }
+
+        private bool NeedsWifiRoleConfiguration(DashboardViewModel? dashboard)
+        {
+            if (dashboard?.WifiConfigurationSnapshot is not { } snapshot ||
+                !snapshot.IsForContext(_activeRouterContext.CurrentProfileId, _activeRouterContext.Version))
+                return true;
+            return DateTimeOffset.UtcNow - snapshot.ObservedAt >= TimeSpan.FromMinutes(5);
         }
 
         private async void EditWifiNetwork_Click(object sender, RoutedEventArgs e)
@@ -691,6 +724,49 @@ namespace RouterPilot.Views
                 Owner = Window.GetWindow(this)
             };
             share.ShowDialog();
+        }
+
+        private void CopyWifiNetworkField_Click(object sender, RoutedEventArgs e)
+        {
+            if (_dedicatedWifiDestination && WifiTabs.SelectedIndex == PassLockProtectedTabSelection.WirelessNetworksTabIndex &&
+                !EnsureWirelessPassLock()) return;
+            if (sender is not MenuItem { Tag: string field, DataContext: WifiNetworkClipboardInfo info }) return;
+            string value = info.ValueFor(field);
+            if (string.IsNullOrWhiteSpace(value)) return;
+
+            try
+            {
+                Clipboard.SetText(value);
+                string label = field switch
+                {
+                    "Ssid" => "SSID",
+                    "Role" => "Network role",
+                    "Band" => "Frequency band",
+                    "Security" => "Security type",
+                    "Channel" => "Channel",
+                    _ => "Wi-Fi network summary"
+                };
+                WifiClipboardStatusText.Text = $"{label} copied.";
+                WifiClipboardStatusText.Visibility = Visibility.Visible;
+            }
+            catch (Exception exception) when (exception is System.Runtime.InteropServices.ExternalException or InvalidOperationException)
+            {
+                WifiClipboardStatusText.Text = "Network information could not be copied. Try again.";
+                WifiClipboardStatusText.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void OpenWifiRecommendationClient_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement { Tag: string macAddress } ||
+                !WifiRecommendationPresentation.CanOpenDetails(macAddress) ||
+                Window.GetWindow(this) is not DashboardWindow dashboard) return;
+
+            bool opened = dashboard.OpenClientDetailsForDeviceIdentity(macAddress);
+            WifiRecommendationStatusText.Text = opened
+                ? string.Empty
+                : "This device is no longer available in the current router profile.";
+            WifiRecommendationStatusText.Visibility = opened ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private bool EnsureWirelessPassLock() => EnsurePassLockForNetworkCommand(PassLockArea.WirelessNetworks);

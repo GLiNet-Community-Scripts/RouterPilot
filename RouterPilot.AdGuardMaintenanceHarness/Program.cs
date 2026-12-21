@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.IO;
 using System.Xml.Linq;
 using System.Text;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -24,6 +25,11 @@ static class Program
         await VerifyIndependentCredentialsAcrossBackgroundReadsAsync();
         await VerifyRouterSessionCoordinationAsync();
         VerifyAdGuardStatisticsCompatibilityFixtures();
+        VerifyBlocklistPresentation();
+        VerifyFlint4FundPresentation();
+        await VerifyFlint4FundRefreshAsync();
+        VerifyStartupInstanceConflictPresentation();
+        VerifyVersionPreparation();
         if (args.Contains("--live-pty-input", StringComparer.Ordinal))
             return await RunLivePtyInputAsync();
         if (args.Contains("--live-tailscale-version", StringComparer.Ordinal))
@@ -175,6 +181,12 @@ static class Program
                aboutXaml.Contains("About.CoffeeButton", StringComparison.Ordinal) &&
                aboutCode.Contains("https://buymeacoffee.com/tcdemo777", StringComparison.Ordinal),
             "About offers the verified optional Buy Me a Coffee support link");
+        Assert(aboutXaml.Contains("Flint 4 Development Fund", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Support the Flint 4 Fund", StringComparison.Ordinal) &&
+               aboutXaml.Contains("Help me bring dedicated Flint 4 hardware testing", StringComparison.Ordinal) &&
+               aboutXaml.Contains("As a solo developer, I genuinely appreciate", StringComparison.Ordinal) &&
+               aboutCode.Contains("LoadFlint4FundAsync", StringComparison.Ordinal),
+            "About presents the optional Flint 4 fund without replacing existing support links");
         Assert(aboutXaml.Contains("@gfondeur", StringComparison.Ordinal) &&
                aboutXaml.Contains("Thank you for your project contribution and for supporting RouterPilot.", StringComparison.Ordinal) &&
                aboutXaml.Contains("NavigateUri=\"https://forum.gl-inet.com/u/gfondeur\" RequestNavigate=\"GitHubLink_RequestNavigate\">@gfondeur", StringComparison.Ordinal) &&
@@ -207,6 +219,117 @@ static class Program
         await VerifyAdGuardUpdateSchedulingAsync();
         Console.WriteLine("AdGuard Home maintenance harness: PASS");
         return 0;
+    }
+
+    private static void VerifyBlocklistPresentation()
+    {
+        var enabled = new AdGuardBlocklist
+        {
+            Enabled = true,
+            RuleCount = 1234,
+            LastUpdated = "2026-12-20T10:30:00Z"
+        };
+        Assert(enabled.ToggleActionDisplay == "Disable", "enabled blocklist has disable action");
+        Assert(enabled.RuleCountLabel == "Rules: 1,234", "blocklist rule count remains formatted");
+        Assert(enabled.LastUpdatedDisplay != enabled.LastUpdated && !enabled.LastUpdatedDisplay.Contains('T'),
+            "blocklist timestamp is formatted for display");
+
+        var zoneUnspecified = new AdGuardBlocklist { LastUpdated = "2026-12-20T10:30:00" };
+        Assert(zoneUnspecified.LastUpdatedDisplay == new DateTime(2026, 12, 20, 10, 30, 0, DateTimeKind.Unspecified)
+            .ToString("g", CultureInfo.CurrentCulture), "blocklist timestamp without a zone is not converted");
+
+        var disabled = new AdGuardBlocklist { Enabled = false, LastUpdated = "not-a-timestamp" };
+        Assert(disabled.ToggleActionDisplay == "Enable", "disabled blocklist has enable action");
+        Assert(disabled.LastUpdatedDisplay == "Update time unavailable", "invalid blocklist timestamp is handled");
+    }
+
+    private static void VerifyFlint4FundPresentation()
+    {
+        const string partial = """{"schemaVersion":1,"campaignId":"flint4-development-fund","campaignTitle":"Flint 4 Development Fund","currency":"USD","targetAmount":425,"confirmedAmount":125,"lastUpdated":"2026-12-20T10:30:00Z","campaignStatus":"fundraising-in-progress"}""";
+        Assert(Flint4FundService.TryParse(partial, out Flint4FundSnapshot fund), "valid Flint 4 fund document parses");
+        Assert(fund.AmountDisplay == "$125.00" && fund.FillPercent > 29.4m && fund.FillPercent < 29.5m && fund.RemainingAmount == 300m && fund.PercentageDisplay == "29.4% funded", "USD Flint 4 progress is calculated");
+        Assert(Flint4FundService.TryParse(partial.Replace("125", "425", StringComparison.Ordinal), out Flint4FundSnapshot reached) && reached.IsGoalReached && reached.RemainingAmount == 0m, "Flint 4 target is recognised");
+        Assert(Flint4FundService.TryParse(partial.Replace("125", "500", StringComparison.Ordinal), out Flint4FundSnapshot exceeded) && exceeded.FillPercent == 100m && exceeded.AmountDisplay == "$500.00", "Flint 4 over-target amount remains visible");
+        Assert(!Flint4FundService.TryParse(partial.Replace("USD", "GBP", StringComparison.Ordinal), out _), "previous GBP fund document is rejected rather than reinterpreted");
+        Assert(!Flint4FundService.TryParse(partial.Replace("125", "-1", StringComparison.Ordinal), out _), "negative fund amount is rejected");
+        Assert(Flint4FundService.TryParse(partial.Replace("125", "null", StringComparison.Ordinal), out Flint4FundSnapshot pending) && !pending.IsAvailable, "unknown historical total remains unavailable");
+        Assert(Flint4FundService.TryParse(File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "docs", "community", "flint4-fund.json")), out Flint4FundSnapshot bundled) &&
+               bundled.IsAvailable && bundled.TargetAmount == Flint4FundSnapshot.Target && bundled.ConfirmedAmount >= 0 &&
+               bundled.LastUpdated is not null && bundled.CampaignStatus == "fundraising-in-progress", "canonical bundled fund data satisfies campaign rules");
+        string canonicalJson = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "docs", "community", "flint4-fund.json"));
+        Assert(Flint4FundService.TryParse(canonicalJson, out Flint4FundSnapshot canonical) && canonical.LastUpdated is not null,
+            "canonical timestamp is valid");
+        string olderJson = canonicalJson.Replace(canonical.LastUpdated!.Value.ToString("O"), canonical.LastUpdated.Value.AddMinutes(-1).ToString("O"), StringComparison.Ordinal);
+        Assert(Flint4FundService.TryParse(olderJson, out Flint4FundSnapshot older) &&
+               Flint4FundService.ChooseLatestConfirmed(bundled, older) == bundled, "older remote data cannot replace a newer confirmed balance");
+        string newerJson = canonicalJson.Replace(canonical.LastUpdated.Value.ToString("O"), canonical.LastUpdated.Value.AddMinutes(1).ToString("O"), StringComparison.Ordinal)
+            .Replace(canonical.ConfirmedAmount!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), "999.99", StringComparison.Ordinal);
+        Assert(Flint4FundService.TryParse(newerJson, out Flint4FundSnapshot newer) &&
+               Flint4FundService.ChooseLatestConfirmed(bundled, newer) == newer, "newer confirmed data supersedes the bundled balance without addition");
+    }
+
+    private static async Task VerifyFlint4FundRefreshAsync()
+    {
+        static string Document(decimal amount, DateTimeOffset updated) =>
+            $$"""{"schemaVersion":1,"campaignId":"flint4-development-fund","campaignTitle":"Flint 4 Development Fund","currency":"USD","targetAmount":425,"confirmedAmount":{{amount.ToString(CultureInfo.InvariantCulture)}},"lastUpdated":"{{updated:O}}","campaignStatus":"fundraising-in-progress"}""";
+
+        DateTimeOffset start = new(2026, 12, 21, 10, 0, 0, TimeSpan.Zero);
+        var clock = new ManualTimeProvider(start);
+        string fixtureRoot = Path.Combine(Path.GetTempPath(), "RouterPilot-Flint4Fund-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(fixtureRoot);
+        try
+        {
+            var paths = new ApplicationDataPathProvider(fixtureRoot, Path.Combine(fixtureRoot, "legacy"));
+            var handler = new TestReleaseHandler((call, _) => Task.FromResult(call switch
+            {
+                1 => JsonResponse(Document(140m, start.AddMinutes(1))),
+                2 => JsonResponse(Document(125m, start)),
+                3 => JsonResponse(Document(120m, start.AddMinutes(2))), // legitimate correction/refund
+                4 => JsonResponse("{ malformed"),
+                _ => new HttpResponseMessage(HttpStatusCode.NotModified)
+            }));
+            using var client = new HttpClient(handler);
+            var service = new Flint4FundService(client, paths, clock);
+
+            Flint4FundSnapshot newer = await service.GetCurrentAsync();
+            Assert(handler.CallCount == 1 && newer.ConfirmedAmount == 140m && !newer.IsStale,
+                "initial About activation retrieves and applies the newer confirmed aggregate");
+            await service.GetCurrentAsync();
+            Assert(handler.CallCount == 1, "cached About return observes the five-minute automatic refresh cooldown");
+            Flint4FundSnapshot older = await service.GetCurrentAsync(forceRefresh: true);
+            Assert(handler.CallCount == 2 && older.ConfirmedAmount == 140m,
+                "manual refresh bypasses cooldown but older confirmed data cannot replace newer data");
+            clock.Advance(TimeSpan.FromMinutes(6));
+            Flint4FundSnapshot corrected = await service.GetCurrentAsync();
+            Assert(handler.CallCount == 3 && corrected.ConfirmedAmount == 120m && !corrected.IsStale,
+                "newer confirmed refund or correction replaces the older aggregate without addition");
+            Flint4FundSnapshot fallback = await service.GetCurrentAsync(forceRefresh: true);
+            Assert(handler.CallCount == 4 && fallback.ConfirmedAmount == 120m && fallback.IsStale,
+                "invalid remote data preserves the last confirmed aggregate as cached fallback");
+        }
+        finally
+        {
+            if (Directory.Exists(fixtureRoot)) Directory.Delete(fixtureRoot, recursive: true);
+        }
+    }
+
+    private static void VerifyStartupInstanceConflictPresentation()
+    {
+        string message = StartupInstanceConflictPresentation.DifferentExecutableMessage;
+        Assert(message.Contains("only one RouterPilot instance", StringComparison.Ordinal) &&
+               message.Contains("tray menu", StringComparison.Ordinal),
+            "different-executable startup conflict gives a safe, actionable explanation");
+    }
+
+    private static void VerifyVersionPreparation()
+    {
+        string root = Directory.GetCurrentDirectory();
+        string project = File.ReadAllText(Path.Combine(root, "RouterPilot", "RouterPilot.csproj"));
+        string installer = File.ReadAllText(Path.Combine(root, "RouterPilot.Installer", "Package.wxs"));
+        Assert(project.Contains("<Version>3.0.6</Version>", StringComparison.Ordinal) &&
+               project.Contains("<InformationalVersion>3.0.6</InformationalVersion>", StringComparison.Ordinal) &&
+               installer.Contains("Version=\"3.0.6\"", StringComparison.Ordinal),
+            "v3.0.6 application and installer metadata remain aligned");
     }
 
     static async Task VerifyAdGuardUpdateSchedulingAsync()

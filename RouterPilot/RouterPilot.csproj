@@ -17,10 +17,10 @@
     <Deterministic>true</Deterministic>
     <DebugType>portable</DebugType>
 
-    <Version>3.0.3</Version>
-    <AssemblyVersion>3.0.3.0</AssemblyVersion>
-    <FileVersion>3.0.3.0</FileVersion>
-    <InformationalVersion>3.0.3</InformationalVersion>
+    <Version>3.0.6</Version>
+    <AssemblyVersion>3.0.6.0</AssemblyVersion>
+    <FileVersion>3.0.6.0</FileVersion>
+    <InformationalVersion>3.0.6</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 
     <ApplicationIcon>Assets\RouterPilot.ico</ApplicationIcon>
@@ -58,6 +58,11 @@
 
     <Content Include="THIRD_PARTY_NOTICES.txt">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+
+    <Content Include="..\docs\community\flint4-fund.json" Link="Assets\flint4-fund.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
 
     <EmbeddedResource Include="CHANGELOG.md">

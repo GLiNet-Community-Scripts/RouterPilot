@@ -127,6 +127,25 @@
             </Style.Triggers>
         </Style>
 
+        <Style x:Key="Protection.BlocklistActionButton"
+               TargetType="Button"
+               BasedOn="{StaticResource Button.Secondary}">
+            <Setter Property="Width" Value="56"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Margin" Value="8,0,0,0"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="FontSize" Value="12"/>
+        </Style>
+
+        <Style x:Key="Protection.BlocklistRemoveButton"
+               TargetType="Button"
+               BasedOn="{StaticResource Protection.BlocklistActionButton}">
+            <Setter Property="Width" Value="32"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Foreground" Value="{DynamicResource Brush.Danger}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource Brush.Danger}"/>
+        </Style>
+
         <Style x:Key="Schedule.CompactButton"
                TargetType="Button"
                BasedOn="{StaticResource Button.Secondary}">
@@ -1326,26 +1345,80 @@
                         </Grid>
 
                         <ListBox ItemsSource="{Binding BlocklistsView}" Style="{StaticResource Protection.List}"
+                                 HorizontalContentAlignment="Stretch"
                                  VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Padding" Value="0"/>
+                                    <Setter Property="Margin" Value="0"/>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
-                                    <Border Padding="12" BorderBrush="{DynamicResource Brush.Border}" BorderThickness="0,0,0,1">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="120"/><ColumnDefinition Width="110"/><ColumnDefinition Width="120"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                            <StackPanel>
-                                                <TextBlock FontWeight="SemiBold" Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock Margin="0,3,0,0" Style="{DynamicResource Text.Secondary}" Text="{Binding Url}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Url}"/>
-                                                <TextBlock Margin="0,3,0,0" Style="{DynamicResource Text.Muted}" Text="{Binding Status}" TextTrimming="CharacterEllipsis"/>
+                                    <Border Padding="14,12" HorizontalAlignment="Stretch" BorderBrush="{DynamicResource Brush.Border}" BorderThickness="0,0,0,1" Tag="{Binding}">
+                                        <Border.ContextMenu>
+                                            <ContextMenu DataContext="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource Self}}"
+                                                         Background="{DynamicResource Brush.SurfaceMuted}"
+                                                         BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1">
+                                                <MenuItem Header="Copy URL" Tag="{Binding Url}" Click="CopyBlocklistUrl_Click"/>
+                                            </ContextMenu>
+                                        </Border.ContextMenu>
+                                        <Grid HorizontalAlignment="Stretch">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="8"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+
+                                            <!-- Keep the current state next to the name, rather than making it compete with row actions. -->
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                                                <TextBlock MaxWidth="340" FontWeight="SemiBold" Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                                <Border Margin="8,0,0,0" VerticalAlignment="Center">
+                                                    <Border.Style>
+                                                        <Style TargetType="Border" BasedOn="{StaticResource Badge}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Enabled}" Value="True">
+                                                                    <Setter Property="Background" Value="{DynamicResource Brush.SuccessSubtle}"/>
+                                                                    <Setter Property="BorderBrush" Value="{DynamicResource Brush.Success}"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Border.Style>
+                                                    <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding EnabledDisplay}"/>
+                                                </Border>
                                             </StackPanel>
-                                            <StackPanel Grid.Column="1"><TextBlock Style="{DynamicResource Text.CardCaption}" Text="STATE"/><TextBlock Margin="0,4,0,0" Text="{Binding EnabledDisplay}"/></StackPanel>
-                                            <StackPanel Grid.Column="2"><TextBlock Style="{DynamicResource Text.CardCaption}" Text="RULES"/><TextBlock Margin="0,4,0,0" Text="{Binding RuleCountDisplay}"/></StackPanel>
-                                            <StackPanel Grid.Column="3"><TextBlock Style="{DynamicResource Text.CardCaption}" Text="UPDATED"/><TextBlock Margin="0,4,0,0" Text="{Binding LastUpdatedDisplay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding LastUpdated}"/></StackPanel>
-                                            <StackPanel Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center">
-                                                <Button Margin="0,0,8,0" Style="{DynamicResource Button.Secondary}" Content="Edit" Tag="{Binding}" Click="EditBlocklist_Click"/>
-                                                <Button Margin="0,0,8,0" Style="{DynamicResource Button.Secondary}" Content="Enable/Disable"
-                                                        Command="{Binding DataContext.ToggleBlocklistCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"/>
-                                                <Button Style="{DynamicResource Button.Secondary}" Content="Remove" Tag="{Binding}" Click="RemoveBlocklist_Click"/>
-                                            </StackPanel>
+
+                                            <TextBlock Grid.Row="1" Margin="0,3,0,0" Style="{DynamicResource Text.Secondary}"
+                                                       Text="{Binding Url}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Url}"/>
+
+                                            <!-- Metadata remains left; the complete action group moves as one unit below it when space is constrained. -->
+                                            <Grid Grid.Row="3" SizeChanged="BlocklistManagementRow_SizeChanged">
+                                                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="0"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                <StackPanel x:Name="BlocklistActionGroup" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Button Width="40" Height="22" MinWidth="0" MinHeight="0" Padding="0" Background="Transparent" BorderThickness="0" Tag="{Binding}"
+                                                            presentation:ToggleSwitchVisual.IsOn="{Binding Enabled, Mode=OneWay}"
+                                                            presentation:ToggleSwitchVisual.IsBusy="{Binding DataContext.IsBusy, RelativeSource={RelativeSource AncestorType=UserControl}, Mode=OneWay}"
+                                                            IsEnabled="{Binding DataContext.ControlsEnabled, RelativeSource={RelativeSource AncestorType=UserControl}, Mode=OneWay}"
+                                                            Style="{StaticResource RouterPilot.CompactToggleSwitch}"
+                                                            Click="BlocklistToggleSwitch_Click"
+                                                            ToolTip="Enable or disable this blocklist"
+                                                            ToolTipService.ShowOnDisabled="True"
+                                                            AutomationProperties.Name="{Binding Name, StringFormat=Enable or disable blocklist {0}}"
+                                                            AutomationProperties.HelpText="{Binding EnabledDisplay, Mode=OneWay}"/>
+                                                    <Button Style="{StaticResource Protection.BlocklistActionButton}" Content="Edit" Tag="{Binding}" Click="EditBlocklist_Click"/>
+                                                    <Button Style="{StaticResource Protection.BlocklistRemoveButton}" Content="&#xE74D;" FontFamily="Segoe MDL2 Assets"
+                                                            ToolTip="Remove blocklist" AutomationProperties.Name="Remove blocklist" Tag="{Binding}" Click="RemoveBlocklist_Click"/>
+                                                </StackPanel>
+                                                <Grid x:Name="BlocklistMetadataGroup" Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*" MinWidth="0"/></Grid.ColumnDefinitions>
+                                                    <TextBlock VerticalAlignment="Center" Style="{DynamicResource Text.Muted}" Text="{Binding RuleCountLabel}" TextTrimming="CharacterEllipsis" ToolTip="{Binding RuleCountLabel}"/>
+                                                    <TextBlock Grid.Column="2" VerticalAlignment="Center" Style="{DynamicResource Text.Muted}" Text="{Binding LastUpdatedLabel}"
+                                                               TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" ToolTip="{Binding LastUpdated}"/>
+                                                </Grid>
+                                            </Grid>
                                         </Grid>
                                     </Border>
                                 </DataTemplate>
@@ -1413,17 +1486,17 @@
     </Grid>
 </TabItem>
 <TabItem Header="Blocked Services">
-                <ScrollViewer x:Name="BlockedServicesScrollViewer" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ScrollViewer x:Name="BlockedServicesScrollViewer" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <ContentControl Margin="0,18,24,24" Content="{Binding}" ContentTemplate="{StaticResource ProtectionTab.BlockedServices}"/>
                 </ScrollViewer>
             </TabItem>
 <TabItem Header="Schedules">
-                <ScrollViewer x:Name="SchedulesScrollViewer" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ScrollViewer x:Name="SchedulesScrollViewer" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <ContentControl Margin="0,18,24,24" Content="{Binding}" ContentTemplate="{StaticResource ProtectionTab.Schedules}"/>
                 </ScrollViewer>
             </TabItem>
 <TabItem Header="Settings">
-                <ScrollViewer x:Name="SettingsScrollViewer" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ScrollViewer x:Name="SettingsScrollViewer" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <Grid Margin="0,18,0,24">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                         <ContentControl Grid.Column="0" Content="{Binding}" ContentTemplate="{StaticResource ProtectionTab.ConfigurationDetails}"/>

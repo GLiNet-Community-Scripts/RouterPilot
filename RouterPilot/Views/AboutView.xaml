@@ -49,6 +49,11 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
+        <Style x:Key="About.FundButton" TargetType="Button" BasedOn="{StaticResource Button.Primary}">
+            <Setter Property="MinWidth" Value="204"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="Padding" Value="16,7"/>
+        </Style>
     </UserControl.Resources>
 
     <Grid x:Name="AboutRoot"
@@ -78,10 +83,20 @@
                     BorderBrush="{DynamicResource Brush.Border}"
                     BorderThickness="0">
             <TabItem Header="About">
-                <Grid x:Name="AboutSurface">
+                <Grid x:Name="AboutSurface"
+                      PreviewMouseMove="AboutSurface_PreviewMouseMove"
+                      PreviewMouseLeftButtonDown="AboutSurface_PreviewMouseLeftButtonDown"
+                      MouseLeave="AboutSurface_MouseLeave">
+                <Canvas x:Name="SeasonalSnowCanvas"
+                        Panel.ZIndex="3"
+                        Visibility="Collapsed"
+                        IsHitTestVisible="False"
+                        ClipToBounds="True" />
                 <ScrollViewer x:Name="AboutContentHost"
+                              Panel.ZIndex="1"
                               VerticalScrollBarVisibility="Auto">
-                    <StackPanel Margin="0,12,24,24">
+                    <Grid x:Name="AboutScrollableLayer">
+                    <StackPanel Panel.ZIndex="1" Margin="0,12,24,24">
                         <Border Style="{DynamicResource Card}">
                             <Grid>
                                 <Grid.ColumnDefinitions>
@@ -155,6 +170,36 @@
                             </Grid>
                         </Border>
 
+                        <Border x:Name="FestiveTreePanel"
+                                Margin="0,14,0,0"
+                                Padding="16"
+                                Visibility="Collapsed"
+                                Style="{DynamicResource Card}">
+                            <StackPanel HorizontalAlignment="Center">
+                                <Canvas Width="220" Height="270" HorizontalAlignment="Center" IsHitTestVisible="False">
+                                    <Ellipse Canvas.Left="28" Canvas.Top="237" Width="165" Height="22" Fill="#55FFFFFF"/>
+                                    <Polygon Points="110,4 116,22 136,22 120,34 126,53 110,42 94,53 100,34 84,22 104,22" Fill="#FFF4C542"/>
+                                    <Polygon Points="110,36 46,150 174,150" Fill="#FF1F7A42"/>
+                                    <Polygon Points="110,78 30,202 190,202" Fill="#FF176438"/>
+                                    <Rectangle Canvas.Left="97" Canvas.Top="195" Width="26" Height="48" RadiusX="4" RadiusY="4" Fill="#FF7A4A27"/>
+                                    <Ellipse Canvas.Left="73" Canvas.Top="112" Width="13" Height="13" Fill="#FFD83A3A"/>
+                                    <Ellipse Canvas.Left="136" Canvas.Top="125" Width="13" Height="13" Fill="#FF3C7FD6"/>
+                                    <Ellipse Canvas.Left="93" Canvas.Top="158" Width="13" Height="13" Fill="#FFCC4FC4"/>
+                                    <Ellipse Canvas.Left="148" Canvas.Top="177" Width="13" Height="13" Fill="#FFD83A3A"/>
+                                    <Ellipse x:Name="FestiveLightOne" Canvas.Left="104" Canvas.Top="94" Width="10" Height="10" Fill="#FFFFF4CC"/>
+                                    <Ellipse x:Name="FestiveLightTwo" Canvas.Left="57" Canvas.Top="172" Width="10" Height="10" Fill="#FFFFE08A"/>
+                                    <Ellipse x:Name="FestiveLightThree" Canvas.Left="123" Canvas.Top="188" Width="10" Height="10" Fill="#FFFFF4CC"/>
+                                    <Rectangle Canvas.Left="38" Canvas.Top="224" Width="42" Height="28" RadiusX="3" RadiusY="3" Fill="#FFB94040"/>
+                                    <Rectangle Canvas.Left="56" Canvas.Top="224" Width="6" Height="28" Fill="#FFF4C542"/>
+                                    <Rectangle Canvas.Left="143" Canvas.Top="219" Width="44" Height="33" RadiusX="3" RadiusY="3" Fill="#FF3C7FD6"/>
+                                    <Rectangle Canvas.Left="162" Canvas.Top="219" Width="6" Height="33" Fill="#FFF4C542"/>
+                                </Canvas>
+                                <TextBlock Margin="0,4,0,0" HorizontalAlignment="Center" TextAlignment="Center" Style="{DynamicResource Text.SectionTitle}" Text="Merry Christmas from RouterPilot!"/>
+                                <TextBlock Margin="0,8,0,0" HorizontalAlignment="Center" TextAlignment="Center" FontSize="14" LineHeight="20" TextWrapping="Wrap" Text="Thank you for being part of the RouterPilot community."/>
+                                <TextBlock Margin="0,8,0,0" HorizontalAlignment="Center" TextAlignment="Center" Style="{DynamicResource Text.Secondary}" FontStyle="Italic" TextWrapping="Wrap" Text="Built with passion. Improved by the community."/>
+                            </StackPanel>
+                        </Border>
+
                         <Border Margin="0,14,0,0"
                                 Style="{DynamicResource Card}">
                             <StackPanel>
@@ -166,13 +211,45 @@
                                                FontSize="14"
                                                LineHeight="20"
                                                TextWrapping="Wrap"
-                                               Text="RouterPilot is a passion project, built through countless early mornings, evenings and cups of coffee. If RouterPilot makes managing your network a little easier, consider supporting its continued development."/>
+                                               Text="RouterPilot is a passion project, built through countless early mornings, evenings and cups of coffee. If RouterPilot makes managing your network a little easier, consider supporting my continued work on it."/>
                                     <TextBlock Margin="0,7,0,0"
                                                Foreground="{DynamicResource Brush.TextSecondary}"
                                                LineHeight="20"
                                                TextWrapping="Wrap"
                                                Text="Entirely optional. Always appreciated."/>
                                 </StackPanel>
+
+                                <Border Margin="0,16,0,0" Padding="14" Style="{DynamicResource Card.Compact}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="124"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                        <Canvas Width="124" Height="194" VerticalAlignment="Center" AutomationProperties.Name="Flint 4 Development Fund progress: $133.88 of $425.00, 31.5 percent funded">
+                                            <Grid Canvas.Left="18" Canvas.Top="8" Width="30" Height="148">
+                                                <Border CornerRadius="15" Background="{DynamicResource Brush.Surface}" BorderBrush="{DynamicResource Brush.BorderStrong}" BorderThickness="1"/>
+                                                <Border x:Name="Flint4FundStemFill" Width="20" Height="0" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,5" CornerRadius="10" Background="{DynamicResource Brush.Warning}"/>
+                                            </Grid>
+                                            <Border Canvas.Left="10" Canvas.Top="142" Width="46" Height="46" CornerRadius="23" Background="{DynamicResource Brush.Surface}" BorderBrush="{DynamicResource Brush.BorderStrong}" BorderThickness="1"/>
+                                            <Ellipse x:Name="Flint4FundBulbFill" Canvas.Left="16" Canvas.Top="148" Width="34" Height="34" Fill="{DynamicResource Brush.Warning}" Opacity="0.35"/>
+                                            <Border Canvas.Left="56" Canvas.Top="8" Width="8" Height="1" Background="{DynamicResource Brush.BorderStrong}"/><TextBlock Canvas.Left="68" Canvas.Top="-1" Style="{DynamicResource Text.Muted}" Text="$425"/>
+                                            <Border Canvas.Left="56" Canvas.Top="41" Width="8" Height="1" Background="{DynamicResource Brush.Border}"/><TextBlock Canvas.Left="68" Canvas.Top="32" Style="{DynamicResource Text.Muted}" Text="$300"/>
+                                            <Border Canvas.Left="56" Canvas.Top="76" Width="8" Height="1" Background="{DynamicResource Brush.Border}"/><TextBlock Canvas.Left="68" Canvas.Top="67" Style="{DynamicResource Text.Muted}" Text="$200"/>
+                                            <Border Canvas.Left="56" Canvas.Top="111" Width="8" Height="1" Background="{DynamicResource Brush.Border}"/><TextBlock Canvas.Left="68" Canvas.Top="102" Style="{DynamicResource Text.Muted}" Text="$100"/>
+                                            <Border Canvas.Left="56" Canvas.Top="146" Width="8" Height="1" Background="{DynamicResource Brush.BorderStrong}"/><TextBlock Canvas.Left="68" Canvas.Top="137" Style="{DynamicResource Text.Muted}" Text="$0"/>
+                                        </Canvas>
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Style="{DynamicResource Text.CardHeading}" Text="Flint 4 Development Fund"/>
+                                            <TextBlock Margin="0,4,0,0" Style="{DynamicResource Text.Secondary}" TextWrapping="Wrap"
+                                                       Text="Help me bring dedicated Flint 4 hardware testing to RouterPilot. Your contributions will help me purchase a test router for compatibility testing, troubleshooting and future development."/>
+                                            <TextBlock x:Name="Flint4FundAmountText" Margin="0,12,0,0" FontSize="22" FontWeight="SemiBold" Text="$133.88 raised of $425.00"/>
+                                            <TextBlock x:Name="Flint4FundSummaryText" Margin="0,2,0,0" Style="{DynamicResource Text.Secondary}" Text="31.5% funded · $291.12 remaining"/>
+                                            <StackPanel Margin="0,8,0,0" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock x:Name="Flint4FundUpdateText" VerticalAlignment="Center" Style="{DynamicResource Text.Muted}" Text="Loading confirmed fundraising update…"/>
+                                                <Button x:Name="Flint4FundRefreshButton" Margin="8,0,0,0" Padding="7,2" Style="{DynamicResource Button.Secondary}" Click="RefreshFlint4Fund_Click" Content="↻" ToolTip="Refresh fundraising figures" AutomationProperties.Name="Refresh fundraising figures"/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="Flint4FundMessageText" Margin="0,6,0,0" Style="{DynamicResource Text.Secondary}" TextWrapping="Wrap" Text="All previous and future contributions to RouterPilot count towards this fundraising goal. As a solo developer, I genuinely appreciate every contribution and the community's continued support."/>
+                                            <Button x:Name="Flint4FundButton" Margin="0,12,0,0" HorizontalAlignment="Left" Style="{StaticResource About.FundButton}" Click="BuyMeACoffee_Click" Content="Support the Flint 4 Fund" ToolTip="Open Buy Me a Coffee to support RouterPilot" AutomationProperties.Name="Support the Flint 4 Fund"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
 
                                 <StackPanel Margin="0,14,0,0">
                                     <WrapPanel VerticalAlignment="Top">
@@ -478,15 +555,41 @@
                                 BorderBrush="{DynamicResource Brush.Border}"
                                 BorderThickness="1"
                                 CornerRadius="10">
-                            <TextBlock HorizontalAlignment="Center"
+                            <TextBlock x:Name="BuiltWithPassionText"
+                                       HorizontalAlignment="Center"
                                        TextAlignment="Center"
                                        FontSize="16"
                                        FontWeight="SemiBold"
                                        Foreground="{DynamicResource Brush.TextPrimary}"
-                                       Text="Built with passion. Improved by the community."/>
+                                       Text="Built with passion. Improved by the community."
+                                       Focusable="True"
+                                       PreviewMouseLeftButtonDown="BuiltWithPassion_Activate"
+                                       KeyDown="BuiltWithPassion_KeyDown"/>
                         </Border>
                     </StackPanel>
+                    <Canvas x:Name="SeasonalSplatCanvas"
+                            Panel.ZIndex="2"
+                            IsHitTestVisible="False"
+                            ClipToBounds="True" />
+                    </Grid>
                 </ScrollViewer>
+
+                <Canvas x:Name="SeasonalActionCanvas"
+                        Panel.ZIndex="4"
+                        IsHitTestVisible="False"
+                        ClipToBounds="True" />
+                <Canvas x:Name="SeasonalCursorCanvas"
+                        Panel.ZIndex="5"
+                        IsHitTestVisible="False"
+                        ClipToBounds="True"
+                        Visibility="Collapsed">
+                    <Ellipse x:Name="SeasonalSnowballCursor" Width="18" Height="18" Fill="#FFF7FBFF" Stroke="#FF91AFC3" StrokeThickness="1">
+                        <Ellipse.Effect>
+                            <DropShadowEffect BlurRadius="3" ShadowDepth="1" Opacity="0.35" Color="#FF6D8DA4"/>
+                        </Ellipse.Effect>
+                    </Ellipse>
+                    <Ellipse x:Name="SeasonalSnowballCursorHighlight" Width="7" Height="5" Fill="#66B5C9D8" Canvas.Left="5" Canvas.Top="7"/>
+                </Canvas>
 
                 <Border x:Name="FlightDeckPreflight"
                         Visibility="Collapsed"
