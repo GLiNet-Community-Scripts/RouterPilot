@@ -1,11 +1,19 @@
 # RouterPilot Changelog
 
+## Development validation — AdGuard Home community beta channel safety
+
+- Corrects the Maintenance AdGuard Home channel mismatch: recognised existing upstream beta installations now use the community updater's explicit interactive `--testing` channel rather than the stable-only release selector.
+- Separates informational official-release availability from actionable community compatibility. An update is offered only after current community metadata, a matching architecture asset and checksum, supported firmware, available storage, expected firmware installation layout and the testing-script capability are verified.
+- Pins a beta update session to the verified downloaded testing script hash and checks its advertised `--testing` support before the script is allowed to run. Stable updater behaviour remains on the established endpoint; no official fallback, forced mode or ignored-free-space option is generated.
+- Adds deterministic updater-policy fixtures for stable/beta channel isolation, downgrade prevention, missing asset/checksum, stale metadata, unknown installations and insufficient storage. Router checks remain read-only and use the existing maintenance-check cadence.
+
 ## Development validation — firmware branch awareness and router identity isolation
 
 - Adds About page visual refinements with a centred decorative rendering area and reduced-motion support. The existing fundraising panel and About-page workflows remain unchanged.
 - Improves decorative rendering lifecycle, interaction pass-through, resource cleanup and bounded animation performance.
 - Refines decorative rendering with varied vector shapes, particle limits and gradual visual transitions.
 - Corrects Analytics Applications chart rendering: responsive plot height, bounded major ticks, theme-aware legend/axis/tooltip paints and subtle major gridlines now prevent the compressed, unreadable traffic plot while preserving reporting data and periods.
+- Corrects Applications access-state synchronisation: explicit and view-activation checks now read the active router's current policy instead of reusing a previously verified presentation-cache entry. The bounded, read-only synchronisation preserves profile/revision safeguards and never writes policies automatically. The table now has one aligned header row and one concise verified/unavailable status line. Data Statistics regression coverage includes external policy changes, ten consecutive authoritative refreshes and no-write verification.
 - Suspends v3.0.6 publication pending owner review of two community-reported firmware defects.
 - Prevents a numerically newer public-catalog release from being recommended across a confirmed firmware branch. RouterPilot now requires matching explicit branch metadata and reports an unconfirmed branch instead of making an unverified recommendation.
 - Excludes partner firmware images from generic model recommendations and retains the router's own read-only firmware response as the primary source.
