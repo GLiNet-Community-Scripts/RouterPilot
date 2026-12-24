@@ -1,5 +1,137 @@
 # RouterPilot Changelog
 
+## Release preparation — v3.0.7 — The Christmas Special — 2026-12-23
+
+- The release review covers changes since the v3.0.6 tag, including Router & System navigation and presentation, Applications Analytics and preloading, external AdGuard Home support, updater channel safeguards, Query Log filtering, package responsiveness and profile isolation.
+- The owner has manually confirmed the Applications navigation crash no longer reproduces with background population. Temporary crash-trace code has been removed after that confirmation.
+- The canonical Debug rebuild and launch passed from `RouterPilot\bin\DevelopmentValidation\RouterPilot.exe`; the visible setup window was verified. The clean Release rebuild and installer build completed with zero warnings and errors. The installer reports ProductVersion 3.0.7.
+- Regression harnesses passed for AdGuard Maintenance, Client Navigation, Data Statistics, PassLock (529 checks), Wi-Fi Radio, Port Forward, Activity Filter, Activity Log, CPU Telemetry, Plugin Action and Network Health. The VPN harness's local coordinator checks passed; its opt-in live mutation step stopped at the explicit confirmation prompt before any router write.
+- The self-contained portable publish contains 530 entries, including the executable, application assembly, dependency manifest and runtime configuration. The annotated `v3.0.7` tag and stable release were published on 2026-12-23 with the installer, portable ZIP, checksum manifest and standalone release notes. The published binary sizes and SHA-256 values match the verified local artifacts.
+- Authenticated live-router release checks were unavailable in this environment because the saved profile credential could not be decrypted. The owner has separately confirmed the Applications navigation fix in Visual Studio with background loading active.
+
+## Development validation — Analytics Applications background preload — 2026-12-23
+
+- The Data Statistics singleton now starts a one-shot Applications preload after the initial dashboard refresh confirms the active router connection, and after a selected router profile reconnects. It retrieves the router-reported application period, statistics, historical chart data, inventory and authoritative access states through the existing services; it does not set the reporting period or add a timer.
+- Applications activation joins the app-owned preload instead of owning its cancellation. Leaving or re-entering the Analytics view no longer cancels or duplicates that operation. Successfully verified data is reused on re-entry for five minutes; explicit refresh and changed inventory can still trigger fresh reads.
+- Preload is skipped while the Applications PassLock area requires unlock, cancelled on lock/profile change/application exit, and guarded by active router context before publication. A stale profile cannot publish into the new profile. The existing per-request concurrency limit remains three.
+- Access-state results now publish as one UI-dispatcher batch after concurrent reads complete, so completion is not reported while the rows still show transient Checking states. Re-entry reuses a fresh result for five minutes; explicit refresh and changed inventory still request current data.
+- Data Statistics WPF regression coverage passed for unload during active preload, continued population, reuse after re-entry without duplicate reads, PassLock blocking, profile cancellation and reloading the next profile. The fixture reported 92 synthetic applications, 67 dispatcher beats and a 329 ms maximum heartbeat gap; these timings are synthetic and variable, not a live-router startup measurement. PassLock passed 529 checks.
+- Debug and canonical DevelopmentValidation were previously built with zero warnings and errors. The owner has since manually confirmed the Applications navigation crash no longer reproduces. Release validation is being rerun after removal of the temporary crash instrumentation; local authenticated router testing is unavailable because the saved router credential could not be decrypted in this environment.
+- Client Navigation must be rerun after normal closure of the current DevelopmentValidation instance, which holds the shared output DLL.
+
+## Development validation — Applications navigation during loading — 2026-12-23
+
+- The first lifecycle correction added activation-generation and cancellation checks. Further owner testing showed app-owned background preloading was needed so navigation could continue during population. The final implementation shares the preload across view activation and teardown, with router-profile and PassLock cancellation safeguards.
+- The owner subsequently confirmed that the crash no longer reproduces in Visual Studio while background population is active. The deterministic WPF fixture also exercises navigation away during delayed access-state reads and repeated tab switches.
+- The deterministic WPF Data Statistics fixture now uses delayed access-state reads and exercises Applications → another tab → Applications while loading, including profile changes and repeated tab switches. It passed with 92 application rows, no stuck loading states and at most three concurrent access-state reads. Other reviewed Loaded/async-void views have their own view-model exception handling, cancellation or deactivation paths; no related failure was reproduced in those code paths.
+- The historical crash did not produce a managed stack trace in this environment. Temporary crash instrumentation was removed after the owner confirmed the correction.
+
+## Development validation — Custom AdGuard Home endpoint support — 2026-12-23
+
+- Added an opt-in AdGuard Home address and port per router profile. The default remains the router address and existing AdGuard port 3000. Router HTTP clients and the RouterManager now resolve the AdGuard endpoint centrally, preserving HTTP/HTTPS selection and normal TLS certificate validation.
+- Added address/port validation and reused the existing authenticated “Test connection” path. Custom endpoints require the existing separate AdGuard credential mode because GL.iNet router session tokens are scoped to the router; saved credentials remain DPAPI-protected per profile.
+- External availability is read through the configured AdGuard API status endpoint, independent of the router’s built-in service state. Router-local AdGuard version/update checks, updater preflight, recovery inspection and cleanup are unavailable in custom mode and guarded from execution.
+- The AdGuard Maintenance regression harness passes custom HTTP/HTTPS host and port, IPv6 formatting, default router:3000 behavior, and invalid address/port fixtures. Live external authentication, router-profile switching and API feature coverage require owner testing; no live router was contacted or mutated during validation.
+
+## Development validation — Application responsiveness review — 2026-12-23
+
+- Blocked Services activation refreshed an unchanged catalogue twice through UI-facing `ObservableCollection`s: the shared catalogue provider cleared/re-added all records, then `ProtectionViewModel` recreated every item and refreshed/sorted the filtered view again. Both layers now compare stable metadata; unchanged catalogues preserve instances, blocked-state properties are reconciled in a batch, and category/filter/summary notifications are skipped when nothing changed. A 1,000-item deterministic fixture measured the former clear-plus-add publication at 1.1 ms with 1,001 collection events; the repeated production reconciliation measured 0.4 ms with zero collection events. These synthetic measurements do not include live router latency or the actual view layout.
+- Known Devices reconciliation previously checked every inventory client against the growing radio-client list (`Any` inside a loop). It now uses a normalized-MAC `HashSet`, avoiding quadratic duplicate detection while retaining the existing source precedence and profile checks.
+- Packages were retested with the 10,000-record WPF fixture: parse/model/sort 105.7 ms; legacy dispatcher publication 363.6 ms with 10,000 notifications; bulk publication 1.4 ms with one notification; production response-to-publication 2.8 ms; search/filter 1.1 ms; virtualized grid measure/layout 78.1 ms; maximum dispatcher heartbeat gap 16.8 ms. This synthetic fixture did not reproduce an application-wide freeze.
+- Existing lifecycle audit found Protection and Clients timers stopped on view deactivation; Query Log's additional 3-second feed is started only while its tab is selected and the user has left live feed enabled. Main router/network/protection views are cached, while several other page views are recreated on navigation. No duplicate timer was added.
+- Remaining limitations: Blocked Services still uses an explicitly non-virtualized wrapping ListBox, so large catalogues realize all service cards; authenticated live-router timing and repeated-navigation memory/CPU soak measurements were unavailable. `AtomicJsonFileStore.Write` is synchronous and `DisposeVpnStatusSocket` synchronously waits during disposal; neither was changed without evidence that these paths account for the reported navigation/button stalls. UI responsiveness therefore remains subject to owner live acceptance.
+- Validation: Client Navigation harness passed (including the new 1,000-item reconciliation fixture and the Packages fixture); Data Statistics WPF harness passed; AdGuard Maintenance passed; PassLock passed 529 checks. Canonical `Start-RouterPilotDevelopment.ps1` rebuilt the final source with zero warnings/errors and verified `RouterPilot\\bin\\DevelopmentValidation\\RouterPilot.exe` by process path and visible window (setup screen). No live router configuration changes were made.
+
+## Development validation — Applications reporting periods and chart time labels — 2026-12-23
+
+- Replaced the static Top Application Traffic period caption with a Past Hour / Past Day / Past Week dropdown. The selector initializes and resynchronizes from the observed `get_top_app_flow_statistics.period_seconds`; matching `get_flow_statistics.time` is required before publishing the combined inventory, chart breakdown and totals. Unavailable or mismatched period metadata fails closed for the combined application view.
+- Applied the shared `RouterPilot.ComboBox` and `RouterPilot.ComboBoxItem` templates to the selector. Its control surface, popup and items use theme-aware resources for dark surfaces, text contrast, focus, hover, selection, disabled states, border and arrow.
+- A router period change is sent only after a user selection, through the existing authenticated router manager, and only after a fresh status read confirms Data Statistics was already enabled and DPI is active. Programmatic synchronization and automatic refresh never call `set_statistics_rule`. The call includes GL.iNet's observed `enable: true`, `type: app` and selected time; no claim is made that this changes or preserves retention beyond the documented time-range behavior. GL.iNet docs describe 1-hour, 1-day and 7-day views and separately note that enabling Data Statistics disables Network Acceleration; the implementation's precondition avoids enabling statistics from an off state.
+- Fixed repeated `00:00` weekly axis labels by formatting actual parsed Unix-second timestamps as `dd MMM` for week, `HH:mm` for hour, and date plus time for a day series crossing local midnight. Tooltips include the actual local date and time. No timestamps or bucket intervals are synthesized.
+- Regression fixtures cover hour/day/week response durations, strict period alignment, mismatch/unknown rejection, weekly date labels, daily midnight context and actual WPF selector/theme resource bindings. Data Statistics and Client Navigation harnesses passed, including their WPF responsiveness fixtures. Canonical DevelopmentValidation rebuilt with zero warnings and errors and verified its executable path/window; it opened to setup, so authenticated router behavior and owner visual acceptance remain pending.
+
+## Development validation — Connectivity initial activation refresh — 2026-12-23
+
+- Connectivity activation and the existing dashboard telemetry refresh now coalesce on one in-flight Ethernet port refresh task instead of dropping activation when a retrieval is already running. The port retrieval uses its own cancellation source, independent of other Router & System telemetry reads.
+- When no port inventory has been displayed yet, the status text identifies the initial loading state. Existing profile-manager identity checks continue to reject responses from a previous router.
+- No additional timer or polling path was introduced. Automated and canonical validation are pending for this entry.
+
+## Development validation — Maintenance relocation and sidebar order — 2026-12-23
+
+- Added Router & System → Maintenance after Tailscale, hosting the retained Backup & Recovery and Diagnostics & Admin sections. Existing handlers, confirmation flows, and the shared MaintenanceViewModel remain in use.
+- Routed legacy standalone Maintenance and saved Health/Snapshots destinations into Router & System. Global search now targets the new destination. Removed the standalone Maintenance sidebar button and placed Activity & Logs below Settings; Devices and Router & System are in the requested relative order.
+- Network Health services and internal snapshots/recovery remain unchanged. No additional polling or router operations were added.
+
+## Development validation — Maintenance Health and Snapshots retirement — 2026-12-23
+
+- Removed the Health and Snapshots entries from the Maintenance tab strip and removed their global-search results. Legacy search targets resolve to the remaining Maintenance overview instead of an invalid tab.
+- Health monitoring, warnings and notifications remain owned by the shared Network Health services and Dashboard. Snapshot services and firmware baseline/recovery paths remain intact; no user files were touched.
+- Health and the user-facing Snapshot interface are retired from Maintenance. Shared Network Health and internal firmware snapshot/recovery services remain available. Backup & Recovery and Diagnostics & Admin are together in Router & System → Maintenance.
+
+## Development validation — Applications chart tooltip refinement — 2026-12-22
+
+- Replaced the oversized default traffic-chart tooltip with a compact rounded LiveCharts tooltip using the active RouterPilot surface, text and border theme colours. It presents a timestamp, visible series with colour markers, sorted recorded usage, an unavailable-measurement count and the total of displayed nonzero measurements. Interpolated chart samples are resolved to their recorded endpoints and are not reported as measured traffic.
+- Added a snapped timestamp crosshair and hover-only scatter markers populated from exact recorded samples; markers clear when the pointer leaves and track the legend's series visibility. Tooltip placement uses LiveCharts boundary correction, and animations are disabled for lightweight pointer updates. Tooltip style follows theme changes; no router requests or new dependencies were added.
+- Data Statistics regression assertions cover the chart's custom tooltip, crosshair and empty hover-marker setup. Live pointer interaction, visual readability across Hour/Day/Week, and owner acceptance in both themes remain outstanding.
+- This records an earlier validation attempt; later canonical and Debug builds superseded it. The owner approved the tooltip presentation.
+
+## Development validation — Application chart correction and period API investigation — 2026-12-22
+
+- The Applications chart dropped the connecting path when timestamps were not strictly increasing: the visual interpolation helper treated out-of-order samples as missing-data boundaries, leaving singleton points. It now sorts each valid contiguous sample run before shape-preserving interpolation, while explicit missing or invalid samples remain gaps. Zero-byte samples remain valid recorded points. Series stroke thickness is 2 px.
+- The compact chart legend now has transparent resting backgrounds, small colored indicators, theme-aware labels and a dimmed state when a series is hidden.
+- The owner supplied observed `set_statistics_rule` parameters for Hour (`time: hour`), Day (`time: day`) and Week (`time: week`), all with `type: app` and `enable: true`. This is a router state-changing RPC, not merely a read parameter. The post-selection retrieval sequence, a read-only current-rule call (if available), and confirmation about issuing the setter only while Data Statistics is already enabled remain needed before implementing the reporting dropdown. No such RPC has been issued by RouterPilot development validation.
+- Regression coverage now exercises reverse-ordered samples through the production WPF chart series, non-negative shape-preserving interpolation, a real zero sample and telemetry gaps. The Data Statistics WPF harness passed; one timing-sensitive run exceeded its dispatcher-gap threshold (570 ms), then a retry passed (310 ms). Owner visual acceptance remains pending.
+
+## Development validation — Packages responsiveness and Applications chart — 2026-12-22
+
+- Confirmed the Packages UI stall was caused by publishing thousands of package models through individual dispatcher-bound `ObservableCollection.Add` notifications. Package parsing, dependency analysis and sorting remain off the dispatcher; publication now uses one bulk collection reset, summary counts use one pass, and the virtualized DataGrid is no longer inside an outer ScrollViewer.
+- The 10,000-record production-path fixture measured parser/model/sort at 81.3 ms, former per-item UI publication at 334.3 ms with 10,000 notifications, bulk publication at 2.2 ms with one notification, production response-to-publication at 2.4 ms, search/filter at 1.0 ms, virtualized DataGrid measure/layout at 62.5 ms, and maximum dispatcher heartbeat gap at 16.2 ms. These are deterministic harness measurements, not live-router measurements.
+- Removed the Applications doughnut and its redundant chart legend. The full-width, 320-DIP Top 10 application history chart now uses thin unfilled series, no point markers, shape-preserving interpolated display samples, gap preservation, a compact clickable legend, and a compact proportional bandwidth breakdown below it. Actual recorded measurements remain unchanged and tooltip values reference recorded measurements.
+- The owner later supplied the confirmed setter and response metadata; Hour/Day/Week selection and strict period alignment are implemented and covered by the Data Statistics regression harness.
+- Automated validation passed: Client Navigation/package performance fixture, Data Statistics WPF fixture, AdGuard Maintenance harness, Plugin Action matrix and PassLock (529 checks). The Data Statistics fixture reported 18 dispatcher beats and a 303 ms maximum gap in its synthetic access-state test; this is distinct from the package publication measurements above.
+- Canonical `Start-RouterPilotDevelopment.ps1` rebuilt the current tree with 0 warnings and 0 errors and verified `RouterPilot\\bin\\DevelopmentValidation\\RouterPilot.exe` by process path and visible setup window. Authenticated router behavior and owner visual acceptance remain pending.
+- The staged Maintenance consolidation was later completed: standalone Maintenance navigation is removed, with Backup & Recovery and Diagnostics & Admin retained in Router & System → Maintenance.
+
+## Development checkpoint audit — 2026-12-22
+
+- Ethernet summary now reports only the number of confirmed connected physical ports. A supported telemetry response with no active links reports zero; unsupported or unavailable telemetry remains explicitly unavailable.
+- Removed the collapsed legacy Router Logs and Packages expanders from System. The dedicated pages remain the only view hosts; Packages is created on tab selection and does not retrieve inventory until the user activates Load packages.
+- Added a service-level single-flight guard for package inventory reads alongside the existing command CanExecute/loading guard. The Packages button remains disabled with an indeterminate progress indicator during retrieval and returns to its ready state through the command's `finally` path. The package inventory remains read-only and uses recycling virtualization.
+- Regression harnesses passed: Client Navigation (including Query Log WPF selection persistence and package loading assertions), AdGuard Maintenance (including updater channel policy), Plugin Action, and PassLock (529 checks). Data Statistics passed on retry; one earlier run exceeded its responsiveness timing threshold, so that fixture remains timing-sensitive.
+- Canonical DevelopmentValidation rebuilt from the current source through `Start-RouterPilotDevelopment.ps1`; XAML compilation succeeded with zero warnings and errors. The script verified the visible `RouterPilot — DEVELOPMENT` window at `RouterPilot\bin\DevelopmentValidation\RouterPilot.exe`. `git diff --check` passed (Git reported only configured LF-to-CRLF normalization notices). Owner live acceptance of the Query Log, Applications and Connectivity behaviors remains outstanding. No broader Maintenance consolidation was started.
+
+## Development validation - Packages explicit loading
+
+- Removes activation and router-profile-triggered package retrieval. Packages now remains responsive and not-loaded until the user explicitly chooses Load packages; the same control becomes Refresh packages after a successful read. Profile changes clear the prior router's inventory without initiating a request.
+
+## Development validation - Router Logs and Packages workspaces
+
+- Promotes Router Logs and package inventory to dedicated full-width Router & System tabs, retaining their existing views, filters, safeguards and lazy package loading. System no longer exposes those sections inline.
+
+## Development validation - Connectivity live port refresh
+
+- Corrects the activation-only Ethernet telemetry lifecycle: while Connectivity is visible, its existing port read now runs from the established dashboard refresh cadence. Consecutive samples update connected-port presence, negotiated speed, RX/TX rates and genuine activity state without navigation or a second refresh timer.
+
+## Development validation - Connected Ethernet Ports refinement
+
+- Connectivity now presents only confirmed active physical Ethernet links in stable physical-port order, with an explicit empty state when no link is detected and a separate unavailable state when telemetry cannot confirm connection state. The duplicate Wi-Fi refresh is no longer requested by this page.
+- Tightens genuine per-port traffic indication to a high-contrast 350 ms native-WPF amber LED pulse with glow, while connected links retain a steady green LED. Motion is disabled outside the visible Connectivity page and when Windows reduces animation.
+
+## Development validation - Ethernet port visual telemetry
+
+- Replaces Connectivity's text-heavy Ethernet presentation with reusable native-WPF RJ45 socket tiles: eight contacts, recessed opening, themed surround, link and activity LEDs, status, negotiated speed and observed RX/TX rates.
+- Port activity is calculated only from valid consecutive physical-port counter samples. It never uses aggregate WAN values or hardware-speed assumptions; missing counters remain visibly unavailable. Animation follows the active Connectivity view and Windows reduced-motion setting.
+
+## Development validation - consolidated Router & System navigation
+
+- Consolidates Ports and Wi-Fi into Connectivity, Multi-WAN and DNS into Internet & DNS, and System Monitor and Advanced into System. The existing read-only controls, role badges, tooltips, status indicators, charts, commands and theme resources are retained inside responsive card sections.
+- Direct global-search routes now open the matching consolidated page. The paired existing telemetry reads are sequenced through their established cancellation-aware refresh paths so one read cannot cancel its sibling; no background polling or router writes were added.
+
+## Development validation — streamlined Maintenance navigation
+
+- Removes the redundant Maintenance Reports and Support tabs, their routes, global-search destinations and tab-specific export/copy handlers. Existing user-created report and diagnostic files are not touched.
+- Retains diagnostics, diagnostic logging, recovery controls, error reporting and About-page support links. Cached legacy Reports or Support selections now normalise safely to the visible Maintenance overview.
+
 ## Development validation — AdGuard Home community beta channel safety
 
 - Corrects the Maintenance AdGuard Home channel mismatch: recognised existing upstream beta installations now use the community updater's explicit interactive `--testing` channel rather than the stable-only release selector.

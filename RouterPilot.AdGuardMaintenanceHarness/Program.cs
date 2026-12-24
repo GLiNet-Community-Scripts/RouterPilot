@@ -16,6 +16,7 @@ using System.Windows;
 using System.Windows.Threading;
 using RouterPilot.Views;
 using RouterPilot.ViewModels;
+using RouterPilot.Configuration;
 
 static class Program
 {
@@ -30,6 +31,7 @@ static class Program
         await VerifyFlint4FundRefreshAsync();
         VerifyStartupInstanceConflictPresentation();
         VerifyVersionPreparation();
+        VerifyCustomAdGuardEndpointResolution();
         if (args.Contains("--live-pty-input", StringComparer.Ordinal))
             return await RunLivePtyInputAsync();
         if (args.Contains("--live-tailscale-version", StringComparer.Ordinal))
@@ -65,6 +67,51 @@ static class Program
             Assert(!AdGuardHomeMaintenanceService.CanLaunchUpdater(status, routerConnected: true, operationRunning: true), $"AdGuard updater disabled while running for {status}");
         }
         Assert(!AdGuardHomeMaintenanceService.CanLaunchUpdater(AdGuardHomeUpdateStatus.UpToDate, routerConnected: true, operationRunning: false), "AdGuard stale update click rejected after refresh");
+        Assert(MaintenanceTabSelection.Normalize((MaintenanceTab)4) == MaintenanceTab.Overview &&
+               MaintenanceTabSelection.Normalize((MaintenanceTab)5) == MaintenanceTab.Overview &&
+               MaintenanceTabSelection.Normalize(MaintenanceTab.Firmware) == MaintenanceTab.Overview &&
+               MaintenanceTabSelection.Normalize(MaintenanceTab.AdGuardHome) == MaintenanceTab.AdGuardHome,
+            "removed Maintenance tab selections safely return to a valid tab");
+        string maintenanceTabXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "MaintenanceView.xaml"));
+        string maintenanceNavigation = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "DashboardWindow.xaml.cs"));
+        string globalSearch = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "ViewModels", "GlobalSearchViewModel.cs"));
+        Assert(!maintenanceTabXaml.Contains("ReportsSection", StringComparison.Ordinal) && !maintenanceTabXaml.Contains("SupportSection", StringComparison.Ordinal) &&
+               !maintenanceNavigation.Contains("maintenance-reports", StringComparison.Ordinal) && !maintenanceNavigation.Contains("maintenance-support", StringComparison.Ordinal) &&
+               !globalSearch.Contains("maintenance-reports", StringComparison.Ordinal) && !globalSearch.Contains("maintenance-support", StringComparison.Ordinal),
+            "removed Maintenance tabs have no visible section, route, or search destination");
+        string routerViewXaml = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "RouterView.xaml"));
+        string routerViewCode = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "RouterPilot", "Views", "RouterView.xaml.cs"));
+        Assert(routerViewXaml.Contains("<TabItem Header=\"Connectivity\">", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("<TabItem Header=\"Internet &amp; DNS\">", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("<TabItem Header=\"System\">", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("<TabItem Header=\"Ports\">", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("<TabItem Header=\"Wi-Fi\">", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("<TabItem Header=\"Multi-WAN\">", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("<TabItem Header=\"DNS\">", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("<TabItem Header=\"System Monitor\">", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("<TabItem Header=\"Advanced\">", StringComparison.Ordinal),
+            "Router & System uses the three consolidated outer pages without nested tabs");
+        Assert(routerViewXaml.Contains("x:Name=\"PortsList\"", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("x:Name=\"WifiRadiosList\"", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("x:Name=\"MultiWanList\"", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("x:Name=\"DnsResolversList\"", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("x:Name=\"PerformanceHistoryList\"", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("RouterLogsExpander", StringComparison.Ordinal) &&
+               !routerViewXaml.Contains("PackageInventoryExpander", StringComparison.Ordinal) &&
+               routerViewXaml.Contains("Header=\"Packages\"", StringComparison.Ordinal) &&
+               routerViewCode.Contains("Connected Ethernet ports: {_ports.Count}", StringComparison.Ordinal) &&
+               routerViewCode.Contains("Ethernet telemetry unavailable", StringComparison.Ordinal) &&
+               routerViewCode.Contains("await RefreshPortsAsync();", StringComparison.Ordinal) &&
+               routerViewCode.Contains("await RefreshMultiWanAsync();", StringComparison.Ordinal) &&
+               routerViewCode.Contains("await RefreshDnsAsync();", StringComparison.Ordinal),
+            "consolidated Router & System pages retain the production controls and sequential refresh paths");
+        Assert(maintenanceNavigation.Contains("router-connectivity", StringComparison.Ordinal) &&
+               maintenanceNavigation.Contains("router-internet-dns", StringComparison.Ordinal) &&
+               maintenanceNavigation.Contains("router-system", StringComparison.Ordinal) &&
+               globalSearch.Contains("Router & System · Connectivity", StringComparison.Ordinal) &&
+               globalSearch.Contains("Router & System · Internet & DNS", StringComparison.Ordinal) &&
+               globalSearch.Contains("Router & System · System", StringComparison.Ordinal),
+            "global search routes Router & System destinations to their consolidated pages");
         Assert(AdGuardHomeUpdaterCommand.BuildStable(false) == AdGuardHomeUpdaterCommand.BaseCommand, "stable default command");
         Assert(AdGuardHomeUpdaterCommand.BuildStable(true).EndsWith(" --select-release", StringComparison.Ordinal), "stable release selection");
         string testingHash = new string('a', 64);
@@ -244,6 +291,58 @@ static class Program
         return 0;
     }
 
+    private static void VerifyCustomAdGuardEndpointResolution()
+    {
+        var settings = new SettingsService();
+        AppSettings profile = new() { RouterHost = "192.0.2.1", AdGuardPort = 3000 };
+        RouterConnectionOptions options = settings.CreateConnectionOptions(profile);
+        Assert(options.AdGuardBaseUri.ToString() == "http://192.0.2.1:3000/", "legacy AdGuard endpoint remains router:3000 by default");
+
+        profile.UseCustomAdGuardAddress = true;
+        profile.CustomAdGuardHost = "dns.example.test";
+        profile.CustomAdGuardPort = 8443;
+        profile.UseAdGuardHttps = true;
+        options = settings.CreateConnectionOptions(profile);
+        Assert(options.AdGuardBaseUri.ToString() == "https://dns.example.test:8443/", "custom HTTPS host and port resolve centrally");
+
+        profile.CustomAdGuardHost = "2001:db8::1";
+        profile.CustomAdGuardPort = 3000;
+        options = settings.CreateConnectionOptions(profile);
+        Assert(options.AdGuardBaseUri.ToString() == "https://[2001:db8::1]:3000/", "custom IPv6 address is bracketed in endpoint URI");
+
+        profile.CustomAdGuardHost = "not a host";
+        bool invalidAddressRejected = false;
+        try { settings.CreateConnectionOptions(profile); } catch (InvalidOperationException) { invalidAddressRejected = true; }
+        Assert(invalidAddressRejected, "invalid custom AdGuard address is rejected");
+
+        profile.CustomAdGuardHost = "dns.example.test";
+        profile.CustomAdGuardPort = 65536;
+        bool invalidPortRejected = false;
+        try { settings.CreateConnectionOptions(profile); } catch (InvalidOperationException) { invalidPortRejected = true; }
+        Assert(invalidPortRejected, "invalid custom AdGuard port is rejected");
+
+        string folder = Path.Combine(Path.GetTempPath(), "RouterPilot-AdGuardEndpoint-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var profileSettings = new SettingsService(folder);
+            RouterProfile first = new() { Id = "first", RouterHost = "192.0.2.1", UseCustomAdGuardAddress = true, CustomAdGuardHost = "one.example.test", CustomAdGuardPort = 8081 };
+            RouterProfile second = new() { Id = "second", RouterHost = "192.0.2.2", UseCustomAdGuardAddress = true, CustomAdGuardHost = "two.example.test", CustomAdGuardPort = 8082 };
+            AppSettings stored = new() { RouterProfiles = [first, second], ActiveRouterProfileId = first.Id };
+            profileSettings.Save(stored);
+            AppSettings loaded = profileSettings.Load();
+            Assert(profileSettings.CreateConnectionOptions(loaded).AdGuardBaseUri.Host == "one.example.test" && profileSettings.CreateConnectionOptions(loaded).AdGuardPort == 8081, "custom endpoint persists for first router profile");
+            loaded.ActiveRouterProfileId = second.Id;
+            profileSettings.Save(loaded);
+            loaded = profileSettings.Load();
+            Assert(profileSettings.CreateConnectionOptions(loaded).AdGuardBaseUri.Host == "two.example.test" && profileSettings.CreateConnectionOptions(loaded).AdGuardPort == 8082, "router profile switch selects isolated custom endpoint");
+        }
+        finally
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+        Console.WriteLine("Custom AdGuard endpoint fixtures: PASS");
+    }
+
     private static void VerifyBlocklistPresentation()
     {
         var enabled = new AdGuardBlocklist
@@ -349,10 +448,10 @@ static class Program
         string root = Directory.GetCurrentDirectory();
         string project = File.ReadAllText(Path.Combine(root, "RouterPilot", "RouterPilot.csproj"));
         string installer = File.ReadAllText(Path.Combine(root, "RouterPilot.Installer", "Package.wxs"));
-        Assert(project.Contains("<Version>3.0.6</Version>", StringComparison.Ordinal) &&
-               project.Contains("<InformationalVersion>3.0.6</InformationalVersion>", StringComparison.Ordinal) &&
-               installer.Contains("Version=\"3.0.6\"", StringComparison.Ordinal),
-            "v3.0.6 application and installer metadata remain aligned");
+        Assert(project.Contains("<Version>3.0.7</Version>", StringComparison.Ordinal) &&
+               project.Contains("<InformationalVersion>3.0.7</InformationalVersion>", StringComparison.Ordinal) &&
+               installer.Contains("Version=\"3.0.7\"", StringComparison.Ordinal),
+            "v3.0.7 application and installer metadata remain aligned");
     }
 
     static async Task VerifyAdGuardUpdateSchedulingAsync()

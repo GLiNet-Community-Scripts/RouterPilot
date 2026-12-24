@@ -2,6 +2,8 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -24,6 +26,9 @@ namespace RouterPilot.Views
         private readonly Func<PassLockArea, string, bool>? _authorizeArea;
         private readonly PassLockService _passLock;
         private int _lastAllowedTabIndex;
+        private CancellationTokenSource? _activationCancellation;
+        private long _activationGeneration;
+        private bool _viewActive;
 
         public AnalyticsView(IInternetSpeedTestService speedTestService, SettingsService settingsService,
             DashboardViewModel dashboard, DataStatisticsViewModel dataStatistics,
@@ -40,19 +45,24 @@ namespace RouterPilot.Views
             DataContext = _dashboard;
             DataStatisticsContent.DataContext = _dataStatistics;
             ApplicationsContent.DataContext = _dataStatistics;
+            ApplicationTrafficChart.Tooltip = _dataStatistics.TrafficChartTooltip;
             SpeedTestPanel.DataContext = _speedTestService;
-            _speedTestService.PropertyChanged += SpeedTestService_PropertyChanged;
+            Loaded += AnalyticsView_Loaded;
             Unloaded += AnalyticsView_Unloaded;
             RefreshRecentHistory();
             RefreshReliability();
             AnalyticsTabs.SelectedIndex = 0;
             UpdateAnalyticsTabVisibility();
-            _passLock.Locked += PassLock_Locked;
         }
 
         private async void AnalyticsTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!ReferenceEquals(e.Source, AnalyticsTabs)) return;
+            await ActivateSelectedTabAsync();
+        }
+
+        private async Task ActivateSelectedTabAsync()
+        {
             if (AnalyticsTabs.SelectedIndex == 2 && _authorizeArea is not null &&
                 !_authorizeArea(PassLockArea.AnalyticsApplications, "Analytics Applications"))
             {
@@ -62,21 +72,60 @@ namespace RouterPilot.Views
             _lastAllowedTabIndex = AnalyticsTabs.SelectedIndex;
 
             UpdateAnalyticsTabVisibility();
-            if (AnalyticsTabs.SelectedIndex is 1 or 2)
+            if (!_viewActive)
+                return;
+
+            long generation = Interlocked.Increment(ref _activationGeneration);
+            CancellationToken token = _activationCancellation?.Token ?? CancellationToken.None;
+            try
             {
-                // Both tabs share one idempotent provider and view model. Only the
-                // Applications tab owns the bounded access-state load lifecycle.
-                await _dataStatistics.EnsureLoadedAsync();
-                if (AnalyticsTabs.SelectedIndex == 2)
-                    await _dataStatistics.RefreshApplicationAccessStatesOnActivationAsync();
+                if (AnalyticsTabs.SelectedIndex is 1 or 2)
+                {
+                    if (AnalyticsTabs.SelectedIndex == 2)
+                        await _dataStatistics.PreloadApplicationDataAsync();
+                    else
+                        await _dataStatistics.EnsureLoadedAsync(token);
+                }
                 else
-                    _dataStatistics.CancelApplicationAccessStateLoad();
+                    _dataStatistics.CancelApplicationAccessStateLoad(viewOwnedOnly: true);
+
+                // Navigation can unload the view while initial data retrieval is
+                // pending. Never let that stale continuation start a new policy
+                // verification after the view has left the visual tree.
+                if (!IsCurrentActivation(generation, token))
+                {
+                    return;
+                }
+
+                if (AnalyticsTabs.SelectedIndex == 2)
+                {
+                    await _dataStatistics.RefreshApplicationAccessStatesOnActivationAsync(token);
+                }
+                else
+                    _dataStatistics.CancelApplicationAccessStateLoad(viewOwnedOnly: true);
             }
-            else
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                _dataStatistics.CancelApplicationAccessStateLoad();
+                // Leaving Analytics or switching the active tab cancels only this
+                // view activation. The shared ViewModel remains available to the
+                // next activation.
             }
         }
+
+        private async void AnalyticsView_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (_viewActive)
+                return;
+            _viewActive = true;
+            _speedTestService.PropertyChanged += SpeedTestService_PropertyChanged;
+            _passLock.Locked += PassLock_Locked;
+            Interlocked.Increment(ref _activationGeneration);
+            _activationCancellation = new CancellationTokenSource();
+            await ActivateSelectedTabAsync();
+        }
+
+        private bool IsCurrentActivation(long generation, CancellationToken token) =>
+            _viewActive && !token.IsCancellationRequested && generation == Interlocked.Read(ref _activationGeneration);
 
         private void UpdateAnalyticsTabVisibility()
         {
@@ -92,8 +141,14 @@ namespace RouterPilot.Views
 
         private void PassLock_Locked(object? sender, EventArgs e)
         {
-            if (Dispatcher.CheckAccess()) ApplicationsContent.Visibility = Visibility.Collapsed;
-            else _ = Dispatcher.BeginInvoke(() => ApplicationsContent.Visibility = Visibility.Collapsed);
+            void LockProtectedContent()
+            {
+                Interlocked.Increment(ref _activationGeneration);
+                _dataStatistics.CancelApplicationAccessStateLoad();
+                ApplicationsContent.Visibility = Visibility.Collapsed;
+            }
+            if (Dispatcher.CheckAccess()) LockProtectedContent();
+            else _ = Dispatcher.BeginInvoke(LockProtectedContent);
         }
 
         private void HistoryRange_Click(object sender, RoutedEventArgs e)
@@ -297,10 +352,15 @@ namespace RouterPilot.Views
 
         private void AnalyticsView_Unloaded(object sender, RoutedEventArgs e)
         {
-            _dataStatistics.CancelApplicationAccessStateLoad();
+            _viewActive = false;
+            Interlocked.Increment(ref _activationGeneration);
+            CancellationTokenSource? activation = _activationCancellation;
+            _activationCancellation = null;
+            activation?.Cancel();
+            activation?.Dispose();
+            _dataStatistics.CancelApplicationAccessStateLoad(viewOwnedOnly: true);
             _speedTestService.PropertyChanged -= SpeedTestService_PropertyChanged;
             _passLock.Locked -= PassLock_Locked;
-            Unloaded -= AnalyticsView_Unloaded;
             // Data Statistics is application-owned shared state. The DI
             // container disposes it during application shutdown, not when a
             // transient Analytics view leaves the visual tree.
@@ -354,8 +414,15 @@ namespace RouterPilot.Views
                 _dataStatistics.SelectedApplicationFilter = filter;
         }
 
-        private async void LoadApplicationAccessStates_Click(object sender, RoutedEventArgs e) =>
+        private async void LoadApplicationAccessStates_Click(object sender, RoutedEventArgs e)
+        {
+            if (_dataStatistics.IsLoadingApplicationAccessStates)
+            {
+                _dataStatistics.CancelApplicationAccessStateLoad();
+                return;
+            }
             await _dataStatistics.LoadApplicationAccessStatesAsync();
+        }
 
         private async void RefreshApplicationDetail_Click(object sender, RoutedEventArgs e)
         {

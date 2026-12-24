@@ -4,7 +4,7 @@
 
 | Version | Support status |
 | --- | --- |
-| 3.0.6 | Current stable release |
+| 3.0.7 | Current stable release |
 | Earlier releases | Update recommended |
 
 ## Reporting a Vulnerability

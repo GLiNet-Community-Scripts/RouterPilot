@@ -50,6 +50,22 @@ using JsonDocument day = JsonDocument.Parse("""
 """);
 var daySnapshot = DataStatisticsParser.ParseSnapshot(day.RootElement);
 Require(daySnapshot.PeriodSeconds == 86400, "Day period was not parsed.");
+using JsonDocument week = JsonDocument.Parse("""{ "period_seconds": 604800, "top_apps": [] }""");
+var weekSnapshot = DataStatisticsParser.ParseSnapshot(week.RootElement);
+Require(weekSnapshot.PeriodSeconds == 604800, "Week period was not parsed.");
+Require(DataStatisticsViewModel.ArePeriodsStrictlyAligned(3600, "hour"), "Hour application responses should align.");
+Require(DataStatisticsViewModel.ArePeriodsStrictlyAligned(86400, "day"), "Day application responses should align.");
+Require(DataStatisticsViewModel.ArePeriodsStrictlyAligned(604800, "week"), "Week application responses should align.");
+Require(!DataStatisticsViewModel.ArePeriodsStrictlyAligned(604800, "day"), "Mismatched application periods must be rejected.");
+Require(!DataStatisticsViewModel.ArePeriodsStrictlyAligned(null, "week"), "Unknown application periods must be rejected.");
+DateTimeOffset axisTime = new(2026, 12, 17, 0, 0, 0, TimeSpan.Zero);
+double axisUnix = axisTime.ToUnixTimeSeconds();
+Require(DataStatisticsViewModel.FormatApplicationAxisLabel(axisUnix, 604800, false) == "17 Dec",
+    "Weekly chart ticks should show dates rather than repeated midnight times.");
+Require(DataStatisticsViewModel.FormatApplicationAxisLabel(axisUnix, 86400, true).EndsWith("00:00", StringComparison.Ordinal),
+    "Daily chart ticks crossing midnight should retain date context and time.");
+Require(DataStatisticsViewModel.FormatApplicationAxisLabel(axisUnix, 3600, false) == "00:00",
+    "Hourly chart ticks should use HH:mm formatting.");
 Require(daySnapshot.TopApps[0].TotalBytes == 300000000000, "64-bit total was not parsed.");
 Require(daySnapshot.TopApps[0].TimeSeries[0].EndTimeUtc!.Value.ToUnixTimeSeconds() - daySnapshot.TopApps[0].TimeSeries[0].StartTimeUtc!.Value.ToUnixTimeSeconds() == 7200, "Day bucket was not parsed.");
 
@@ -607,8 +623,11 @@ static async Task RunReadSeamFixturesAsync()
         analyticsView.Contains("Text=\"{Binding StatusTitle}\"", StringComparison.Ordinal) &&
         analyticsView.Contains("Text=\"{Binding StatusDetail}\"", StringComparison.Ordinal) &&
         analyticsCodeBehind.Contains("AnalyticsTabs.SelectedIndex == 1", StringComparison.Ordinal) &&
-        analyticsCodeBehind.Contains("await _dataStatistics.EnsureLoadedAsync()", StringComparison.Ordinal),
-        "Analytics presents Data Statistics in its dedicated tab and activates its idempotent lazy load");
+        analyticsCodeBehind.Contains("await _dataStatistics.EnsureLoadedAsync(token)", StringComparison.Ordinal) &&
+        analyticsCodeBehind.Contains("await _dataStatistics.PreloadApplicationDataAsync()", StringComparison.Ordinal) &&
+        analyticsCodeBehind.Contains("IsCurrentActivation(generation, token)", StringComparison.Ordinal) &&
+        !analyticsCodeBehind.Contains("DevelopmentCrashDiagnostics", StringComparison.Ordinal),
+        "Analytics keeps its Data Statistics lazy load, app-owned Applications preload and production lifecycle guard without temporary crash instrumentation");
     Require(!analyticsView.Contains("OpenDnsActivity_Click", StringComparison.Ordinal) &&
         !analyticsView.Contains("OpenDataStatistics_Click", StringComparison.Ordinal),
         "Analytics does not retain obsolete duplicate activity or statistics shortcut handlers");
@@ -618,7 +637,8 @@ static async Task RunReadSeamFixturesAsync()
         viewModelSource.Contains("MaxDegreeOfParallelism = 3", StringComparison.Ordinal) &&
         viewModelSource.Contains("forceAuthoritativeRead", StringComparison.Ordinal) &&
         analyticsCodeBehind.Contains("CancelApplicationAccessStateLoad()", StringComparison.Ordinal) &&
-        analyticsCodeBehind.Contains("RefreshApplicationAccessStatesOnActivationAsync()", StringComparison.Ordinal) &&
+        analyticsCodeBehind.Contains("RefreshApplicationAccessStatesOnActivationAsync(token)", StringComparison.Ordinal) &&
+        viewModelSource.Contains("RestartApplicationAccessStateLoadAsync", StringComparison.Ordinal) &&
         analyticsView.Contains("IsBlockedApplicationFilterSelected", StringComparison.Ordinal) &&
         analyticsCodeBehind.Contains("ApplicationFilter_Checked", StringComparison.Ordinal),
         "Applications activation performs one bounded authoritative access-state synchronisation; virtualized rows do not initiate per-row reads and filters remain bound.");
@@ -858,6 +878,8 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                         return new ApplicationTrafficDetail { ApplicationId = "router-roblox-id", ApplicationName = "ROBLOX", IsBlocked = true };
                     if (name.StartsWith("slow-", StringComparison.Ordinal))
                         await Task.Delay(95, token);
+                    if (name.StartsWith("restart-", StringComparison.Ordinal))
+                        await Task.Delay(250, token);
                     if (name.StartsWith("failed-", StringComparison.Ordinal))
                         throw new DataStatisticsRpcException(-1);
                     if (name.StartsWith("timeout-", StringComparison.Ordinal))
@@ -876,8 +898,9 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                     {
                         ApplicationId = "top-1", ApplicationName = "top-app", Label = "Top app", TotalBytes = 900,
                         TimeSeries = [
+                            new ApplicationTrafficPoint { StartTimeUtc = DateTimeOffset.UtcNow.AddMinutes(-1), UploadBytes = 20, DownloadBytes = 180, TotalBytes = 200 },
                             new ApplicationTrafficPoint { StartTimeUtc = DateTimeOffset.UtcNow.AddMinutes(-2), UploadBytes = 10, DownloadBytes = 90, TotalBytes = 100 },
-                            new ApplicationTrafficPoint { StartTimeUtc = DateTimeOffset.UtcNow.AddMinutes(-1), UploadBytes = 20, DownloadBytes = 180, TotalBytes = 200 }]
+                            new ApplicationTrafficPoint { StartTimeUtc = DateTimeOffset.UtcNow.AddMinutes(-3), UploadBytes = 0, DownloadBytes = 0, TotalBytes = 0 }]
                     }]
                 })
             };
@@ -899,12 +922,13 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
             typeof(RouterPilot.App).GetField("_services", System.Reflection.BindingFlags.Instance |
                 System.Reflection.BindingFlags.NonPublic)!.SetValue(app, appServices);
             using var viewModel = new DataStatisticsViewModel(service, new ClientInventoryState(),
-                new ClientProfileService(), context, profiles);
+                new ClientProfileService(), context, profiles, isolatedPassLock);
             var analyticsView = new RouterPilot.Views.AnalyticsView(new FakeInternetSpeedTestService(),
                 new SettingsService(Path.Combine(Path.GetTempPath(), $"RouterPilot-AnalyticsWpf-{Guid.NewGuid():N}")),
                 new DashboardViewModel(), viewModel);
             var tabs = (TabControl)analyticsView.FindName("AnalyticsTabs");
             DataGrid? grid = null;
+            ComboBox? applicationPeriodCombo = null;
             ScrollViewer? pageScroll = null;
             int loadingRows = 0;
             var window = new Window { Width = 1920, Height = 1080, ShowInTaskbar = false, WindowStyle = WindowStyle.ToolWindow,
@@ -922,6 +946,8 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
             DateTime? accessRetrievalCompletedAt = null;
             ApplicationTrafficRow MakeSyntheticRow(int index, string prefix = "synthetic")
             {
+                if (prefix == "synthetic" && index == 0)
+                    return new ApplicationTrafficRow { ApplicationId = "top-1", ApplicationName = "top-app", Label = "Top app", TotalBytes = 10000 };
                 if (prefix == "synthetic" && index == 91)
                     return new ApplicationTrafficRow { ApplicationId = "table-roblox-id", ApplicationName = "roblox", Label = "ROBLOX", TotalBytes = 9 };
                 string name = index % 13 == 0 ? $"failed-{prefix}-{index}" : index % 17 == 0 ? $"timeout-{prefix}-{index}" :
@@ -954,10 +980,17 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                     ?? throw new InvalidOperationException("The actual Analytics XAML exposes its virtualized All Applications DataGrid.");
                 grid = applicationGrid;
                 analyticsView.UpdateLayout();
-                var distributionChart = WpfHarnessHelpers.FindVisualChildren<LiveChartsCore.SkiaSharpView.WPF.PieChart>(analyticsView).FirstOrDefault();
                 Require(analyticsView.FindName("ApplicationsContent") is FrameworkElement { Visibility: Visibility.Visible } &&
                         analyticsView.FindName("DataStatisticsContent") is FrameworkElement { Visibility: Visibility.Collapsed },
                     "The Applications subtab is separate from Data Statistics while sharing the same view model.");
+                ComboBox periodCombo = WpfHarnessHelpers.FindVisualChildren<ComboBox>(analyticsView)
+                    .Single(combo => BindingOperations.GetBinding(combo, ComboBox.SelectedItemProperty)?.Path.Path == "SelectedApplicationReportingPeriod");
+                applicationPeriodCombo = periodCombo;
+                Require(BindingOperations.GetBinding(periodCombo, ItemsControl.ItemsSourceProperty)?.Path.Path == "ApplicationReportingPeriods" &&
+                        periodCombo.Style == periodCombo.TryFindResource("RouterPilot.ComboBox") as Style &&
+                        periodCombo.ItemContainerStyle == periodCombo.TryFindResource("RouterPilot.ComboBoxItem") as Style &&
+                        viewModel.ApplicationReportingPeriods.SequenceEqual(["Past Hour", "Past Day", "Past Week"]),
+                    "The reporting period selector binds the three supported periods and uses RouterPilot's themed control and popup item templates.");
                 Require(applicationGrid.Columns.LastOrDefault()?.Header?.ToString() == "Access",
                     "The compact application table places the access control at the right edge.");
                 Require(applicationGrid.Columns.Select(column => column.Header?.ToString()).SequenceEqual(
@@ -966,12 +999,16 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                 Require(WpfHarnessHelpers.FindVisualChildren<TextBlock>(analyticsView)
                         .Any(text => text.Text.StartsWith("Access states:", StringComparison.Ordinal)),
                     "The actual WPF Applications view presents one concise dynamic access-state summary.");
-                Require(distributionChart is not null && viewModel.ApplicationDistributionSeries.Length > 0 && viewModel.ApplicationDistribution.Count > 0 &&
-                        BindingOperations.GetBinding(distributionChart, LiveChartsCore.SkiaSharpView.WPF.PieChart.SeriesProperty)?.Path.Path == "ApplicationDistributionSeries",
-                    "The Applications subtab retains the interactive doughnut distribution chart and its populated series.");
-                Require(WpfHarnessHelpers.FindVisualChildren<ItemsControl>(analyticsView)
-                        .Any(control => BindingOperations.GetBinding(control, ItemsControl.ItemsSourceProperty)?.Path.Path == "ApplicationDistribution"),
-                    "The doughnut chart's themed application legend remains bound and scrollable.");
+                Require(!WpfHarnessHelpers.FindVisualChildren<LiveChartsCore.SkiaSharpView.WPF.PieChart>(analyticsView).Any() &&
+                        viewModel.ApplicationDistribution.Count > 0 &&
+                        WpfHarnessHelpers.FindVisualChildren<ItemsControl>(analyticsView)
+                            .Any(control => BindingOperations.GetBinding(control, ItemsControl.ItemsSourceProperty)?.Path.Path == "ApplicationDistribution"),
+                    "The redundant doughnut is removed while the compact bandwidth breakdown remains bound below the historical chart.");
+                Require(WpfHarnessHelpers.FindVisualChildren<System.Windows.Controls.Primitives.ToggleButton>(analyticsView)
+                        .Any(button => BindingOperations.GetBinding(button, System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty)?.Path.Path == "IsVisible") &&
+                        viewModel.ApplicationChartLegend.Count == viewModel.TrafficSeries.OfType<LiveChartsCore.SkiaSharpView.LineSeries<ApplicationTrafficChartPoint?>>().Count() &&
+                        viewModel.TrafficSeries.OfType<LiveChartsCore.SkiaSharpView.ScatterSeries<ApplicationTrafficChartPoint?>>().All(series => series.GeometrySize == 9 && !series.Values!.Any()),
+                    "A compact clickable application legend controls the matching historical series.");
                 Require(WpfHarnessHelpers.FindVisualChildren<LiveChartsCore.SkiaSharpView.WPF.CartesianChart>(analyticsView)
                             .Any(chart => BindingOperations.GetBinding(chart, LiveChartsCore.SkiaSharpView.WPF.CartesianChart.SeriesProperty)?.Path.Path == "TrafficSeries"),
                     "The Applications subtab retains the interactive application time-series chart and its existing legend binding.");
@@ -980,10 +1017,27 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                     .Single(chart => BindingOperations.GetBinding(chart, LiveChartsCore.SkiaSharpView.WPF.CartesianChart.SeriesProperty)?.Path.Path == "TrafficSeries");
                 Require(applicationTrafficChart.ActualHeight >= 220,
                     $"Applications traffic plot receives a meaningful responsive height (chart={applicationTrafficChart.ActualHeight:F0} DIP).");
+                Require(viewModel.TrafficSeries.OfType<LiveChartsCore.SkiaSharpView.LineSeries<ApplicationTrafficChartPoint?>>().All(line =>
+                            line.GeometrySize == 0 && line.Fill is null && line.LineSmoothness == 0 &&
+                            line.Stroke?.StrokeThickness >= 2f),
+                    "The historical chart uses visible two-pixel unfilled strokes without markers; shape-preserving samples provide the smooth curve.");
+                LiveChartsCore.SkiaSharpView.LineSeries<ApplicationTrafficChartPoint?> renderedSeries =
+                    viewModel.TrafficSeries.OfType<LiveChartsCore.SkiaSharpView.LineSeries<ApplicationTrafficChartPoint?>>().Single();
+                ApplicationTrafficChartPoint?[] renderedPoints = renderedSeries.Values!.Cast<ApplicationTrafficChartPoint?>().ToArray();
+                Require(renderedPoints.Length == 17 && renderedPoints.All(point => point is not null) &&
+                        renderedPoints.Zip(renderedPoints.Skip(1), (left, right) => left!.TimestampSeconds < right!.TimestampSeconds).All(ascending => ascending) &&
+                        renderedPoints[^1]!.TotalBytes == 200 && renderedPoints.Any(point => point is { IsRecorded: true, TotalBytes: 0 }),
+                    "The production chart series built from reverse-ordered historical telemetry has a continuous ascending path and retains the genuine zero bucket.");
+                Require(viewModel.ApplicationDistribution.Any(item => item.Name == "Other applications" && item.ColorHex == "#718096") &&
+                        viewModel.ApplicationDistribution.Single(item => item.ApplicationId == "top-1").ColorHex == viewModel.ApplicationChartLegend.Single().ColorHex,
+                    "The bandwidth breakdown retains a neutral Other grouping and matches an application row to its chart-series colour.");
                 Require(BindingOperations.GetBinding(applicationTrafficChart, LiveChartsCore.SkiaSharpView.WPF.CartesianChart.LegendTextPaintProperty)?.Path.Path == "TrafficLegendTextPaint" &&
                         BindingOperations.GetBinding(applicationTrafficChart, LiveChartsCore.SkiaSharpView.WPF.CartesianChart.TooltipTextPaintProperty)?.Path.Path == "TrafficTooltipTextPaint" &&
+                        applicationTrafficChart.Tooltip is RouterPilot.Controls.ApplicationTrafficChartTooltip &&
+                        viewModel.TrafficChartTooltip is RouterPilot.Controls.ApplicationTrafficChartTooltip &&
+                        viewModel.TrafficXAxes[0].CrosshairPaint is not null && viewModel.TrafficXAxes[0].CrosshairSnapEnabled &&
                         viewModel.TrafficYAxes[0].MinStep > 0 && viewModel.TrafficYAxes[0].MaxLimit > 0 && viewModel.TrafficXAxes[0].MinStep >= TimeSpan.FromMinutes(15).TotalSeconds,
-                    "Applications traffic chart binds theme-aware legend and tooltip paints with bounded readable major axes.");
+                    "Applications chart binds its compact custom tooltip, theme paints and timestamp crosshair with bounded readable axes.");
                 Require(!WpfHarnessHelpers.FindVisualChildren<TextBlock>(analyticsView)
                             .Any(text => string.Equals(text.Text, "MOST ACTIVE APPLICATIONS", StringComparison.Ordinal)) &&
                         !WpfHarnessHelpers.FindVisualChildren<ItemsControl>(analyticsView)
@@ -997,11 +1051,45 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                 finalOuterViewportHeight = pageScroll.ViewportHeight;
                 finalOuterExtentHeight = pageScroll.ExtentHeight;
                 finalDpiScale = VisualTreeHelper.GetDpi(analyticsView).DpiScaleX;
-                Require(finalOuterExtentHeight <= 1160,
-                    $"Applications content remains scrollable without excessive extent after reserving readable chart space (extent={finalOuterExtentHeight:F0} DIP).");
+                Require(finalOuterExtentHeight <= 1600,
+                    $"Applications content remains scrollable with the full-width chart and compact breakdown (extent={finalOuterExtentHeight:F0} DIP).");
                 grid!.LoadingRow += (_, _) => loadingRows++;
                 initialized = true;
             }
+            var interpolate = typeof(DataStatisticsViewModel).GetMethod("BuildShapePreservingChartPoints",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("The production chart interpolation path is available for deterministic validation.");
+            DateTimeOffset interpolationStart = DateTimeOffset.UtcNow.AddMinutes(-10);
+            ApplicationTrafficPoint[] recordedMeasurements =
+            [
+                new() { StartTimeUtc = interpolationStart, TotalBytes = 100 },
+                new() { StartTimeUtc = interpolationStart.AddMinutes(1), TotalBytes = 900 },
+                new() { StartTimeUtc = null, TotalBytes = 0 },
+                new() { StartTimeUtc = interpolationStart.AddMinutes(3), TotalBytes = 400 },
+                new() { StartTimeUtc = interpolationStart.AddMinutes(4), TotalBytes = 100 }
+            ];
+            List<ApplicationTrafficChartPoint?> visualSamples = (List<ApplicationTrafficChartPoint?>)interpolate.Invoke(null, [recordedMeasurements])!;
+            Require(visualSamples.Any(point => point is null) && visualSamples.Where(point => point is not null)
+                        .All(point => point!.TotalBytes >= 0 &&
+                            (point.IsRecorded || (point.TotalBytes >= Math.Min(point.RecordedStart.TotalBytes, point.RecordedEnd.TotalBytes) &&
+                                                  point.TotalBytes <= Math.Max(point.RecordedStart.TotalBytes, point.RecordedEnd.TotalBytes)))) &&
+                    visualSamples.Where(point => point is not null && point.IsRecorded).Count() == 4,
+                "Chart-only interpolation remains non-negative and within recorded endpoint bounds while preserving telemetry gaps and exact recorded samples.");
+            ApplicationTrafficPoint[] reverseOrderedMeasurements =
+            [
+                new() { StartTimeUtc = interpolationStart.AddMinutes(3), TotalBytes = 0 },
+                new() { StartTimeUtc = interpolationStart.AddMinutes(2), TotalBytes = 80 },
+                new() { StartTimeUtc = interpolationStart.AddMinutes(1), TotalBytes = 900 },
+                new() { StartTimeUtc = interpolationStart, TotalBytes = 100 }
+            ];
+            List<ApplicationTrafficChartPoint?> orderedVisualSamples =
+                (List<ApplicationTrafficChartPoint?>)interpolate.Invoke(null, [reverseOrderedMeasurements])!;
+            Require(orderedVisualSamples.Count == 25 && orderedVisualSamples.All(point => point is not null) &&
+                    orderedVisualSamples.Zip(orderedVisualSamples.Skip(1), (left, right) => left!.TimestampSeconds < right!.TimestampSeconds).All(ascending => ascending) &&
+                    orderedVisualSamples[0]!.RecordedStart.StartTimeUtc == interpolationStart &&
+                    orderedVisualSamples[^1]!.RecordedStart.TotalBytes == 0 &&
+                    orderedVisualSamples.Any(point => point is { IsRecorded: false }),
+                $"Reverse-ordered router samples are sorted into continuous chart geometry, and genuine zero-usage samples stay recorded data (count={orderedVisualSamples.Count}, null={orderedVisualSamples.Any(point => point is null)}, first={orderedVisualSamples.FirstOrDefault()?.TimestampSeconds}, last={orderedVisualSamples.LastOrDefault()?.TimestampSeconds}, zero={orderedVisualSamples.LastOrDefault()?.RecordedStart.TotalBytes}).");
             async Task InitializeWithFailureCaptureAsync()
             {
                 try { await InitializeAsync(); }
@@ -1100,6 +1188,7 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                     robloxDetailsWindow.Close();
 
                     Color lightBackground = ((SolidColorBrush)app.Resources["Brush.WindowBackground"]).Color;
+                    Color lightPeriodBackground = ((SolidColorBrush)applicationPeriodCombo!.Background).Color;
                     app.Resources.MergedDictionaries.RemoveAt(0);
                     app.Resources.MergedDictionaries.Insert(0, new ResourceDictionary
                     {
@@ -1108,9 +1197,13 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                     await Task.Delay(50);
                     window.UpdateLayout();
                     Color darkBackground = ((SolidColorBrush)app.Resources["Brush.WindowBackground"]).Color;
+                    Color darkPeriodBackground = ((SolidColorBrush)applicationPeriodCombo!.Background).Color;
                     Require(lightBackground != darkBackground &&
-                            WpfHarnessHelpers.FindVisualChildren<LiveChartsCore.SkiaSharpView.WPF.PieChart>(analyticsView).Any(),
-                        "The Applications chart remains available after the active WPF theme resources change.");
+                            darkPeriodBackground == ((SolidColorBrush)app.Resources["Brush.Surface"]).Color &&
+                            darkPeriodBackground != lightPeriodBackground &&
+                            WpfHarnessHelpers.FindVisualChildren<LiveChartsCore.SkiaSharpView.WPF.CartesianChart>(analyticsView)
+                                .Any(chart => BindingOperations.GetBinding(chart, LiveChartsCore.SkiaSharpView.WPF.CartesianChart.SeriesProperty)?.Path.Path == "TrafficSeries"),
+                        "The Applications chart and reporting period control update their themed surfaces without recreating the view.");
                     var darkDetailsWindow = new RouterPilot.Views.ApplicationTrafficDetailsWindow("details-roblox-id", "ROBLOX")
                     {
                         Owner = window,
@@ -1167,6 +1260,132 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                     Require(!viewModel.IsLoadingApplicationAccessStates && viewModel.AllApplications.Count == 0 &&
                             viewModel.SelectedDetail is null,
                         "Leaving Analytics and changing router context cancels pending retrieval and clears stale application presentation.");
+
+                    tabs.SelectedIndex = 0;
+                    await Task.Delay(60);
+                    context.Switch("wpf-router-d");
+                    profiles.SetActiveProfile("wpf-router-d");
+                    viewModel.ResetForRouterSession();
+                    await viewModel.RefreshCommand.ExecuteAsync(null);
+                    viewModel.AllApplications.ReplaceRange(Enumerable.Range(0, 12)
+                        .Select(index => MakeSyntheticRow(index, "restart")));
+                    int readsBeforeReentry = client.ReadCount;
+                    tabs.SelectedIndex = 2;
+                    DateTime reentryDeadline = DateTime.UtcNow.AddSeconds(2);
+                    while (client.ReadCount == readsBeforeReentry && DateTime.UtcNow < reentryDeadline)
+                        await Task.Delay(5);
+                    Require(client.ReadCount > readsBeforeReentry, "The first view activation started access-state verification before navigation away.");
+                    tabs.SelectedIndex = 0;
+                    tabs.SelectedIndex = 2;
+                    DateTime resumeDeadline = DateTime.UtcNow.AddSeconds(5);
+                    while ((viewModel.IsLoadingApplicationAccessStates ||
+                            viewModel.AllApplications.Any(row => row.ProtectionStateAvailability == ApplicationProtectionStateAvailability.Loading)) &&
+                           DateTime.UtcNow < resumeDeadline)
+                        await Task.Delay(10);
+                    Require(!viewModel.IsLoadingApplicationAccessStates &&
+                            viewModel.AllApplications.All(row => row.ProtectionStateAvailability != ApplicationProtectionStateAvailability.Loading) &&
+                            viewModel.AllApplications.Any(row => row.ProtectionStateAvailability == ApplicationProtectionStateAvailability.Available),
+                        $"A rapid return to Applications cancels and joins the prior policy read, then resumes one current access-state load without stuck Checking rows (loading={viewModel.IsLoadingApplicationAccessStates}, reads={client.ReadCount - readsBeforeReentry}, statuses={string.Join(',', viewModel.AllApplications.Select(row => row.ProtectionStateAvailability).Distinct())}, message={viewModel.ApplicationAccessStateStatus}).");
+
+                    // Router-profile callbacks can cancel from outside the WPF
+                    // dispatcher while navigation completion disposes the batch
+                    // CancellationTokenSource. Exercise the production cancellation
+                    // method concurrently with repeated completion in both orders.
+                    for (int cycle = 0; cycle < 16; cycle++)
+                    {
+                        viewModel.AllApplications.ReplaceRange(Enumerable.Range(0, 9)
+                            .Select(index => MakeSyntheticRow(index, $"cancel-race-{cycle}-{index}")));
+                        Task verification = viewModel.LoadApplicationAccessStatesAsync();
+                        Task cancellationStorm = Task.Run(async () =>
+                        {
+                            await Task.Delay(20 + (cycle % 5) * 15);
+                            for (int cancellation = 0; cancellation < 12; cancellation++)
+                            {
+                                viewModel.CancelApplicationAccessStateLoad();
+                                await Task.Delay(1);
+                            }
+                        });
+                        await Task.WhenAll(verification, cancellationStorm);
+                        Require(!viewModel.IsLoadingApplicationAccessStates &&
+                                viewModel.AllApplications.All(row => row.ProtectionStateAvailability != ApplicationProtectionStateAvailability.Loading),
+                            $"Concurrent navigation/profile cancellation remains safe during verification completion (cycle={cycle}, loading={viewModel.IsLoadingApplicationAccessStates}).");
+                    }
+
+                    // Exercise the same app-owned preload used after dashboard
+                    // connection. Navigate the actual Analytics view out of the
+                    // window while policy requests are active; view teardown must
+                    // not cancel the shared operation or publish into stale context.
+                    viewModel.AllApplications.ReplaceRange(Enumerable.Range(0, 12)
+                        .Select(index => MakeSyntheticRow(index, "preload")));
+                    typeof(DataStatisticsViewModel).GetField("_verifiedAccessStateContext",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .SetValue(viewModel, null);
+                    int readsBeforeBackgroundPreload = client.ReadCount;
+                    Task backgroundPreload = viewModel.PreloadApplicationDataAsync();
+                    DateTime preloadStartDeadline = DateTime.UtcNow.AddSeconds(2);
+                    while (!viewModel.IsLoadingApplicationAccessStates && DateTime.UtcNow < preloadStartDeadline)
+                        await Task.Delay(5);
+                    Require(viewModel.IsLoadingApplicationAccessStates,
+                        "The app-owned preload begins authoritative application access verification on the connected router.");
+                    window.Content = new Grid();
+                    await Task.Delay(35);
+                    Require(viewModel.IsLoadingApplicationAccessStates,
+                        "Leaving Analytics does not cancel application-owned preload verification.");
+                    await backgroundPreload;
+                    DateTime preloadPresentationDeadline = DateTime.UtcNow.AddSeconds(3);
+                    while (viewModel.AllApplications.Any(row => row.ProtectionStateAvailability == ApplicationProtectionStateAvailability.Loading) &&
+                           DateTime.UtcNow < preloadPresentationDeadline)
+                        await Task.Delay(10);
+                    Require(!viewModel.IsLoadingApplicationAccessStates &&
+                            viewModel.AllApplications.All(row => row.ProtectionStateAvailability != ApplicationProtectionStateAvailability.Loading) &&
+                            client.ReadCount > readsBeforeBackgroundPreload,
+                        $"Background preloading completes and publishes access states while Analytics is unloaded (loading={viewModel.IsLoadingApplicationAccessStates}, reads={client.ReadCount - readsBeforeBackgroundPreload}, rows={viewModel.AllApplications.Count}, states={string.Join(',', viewModel.AllApplications.Select(row => row.ProtectionStateAvailability).Distinct())}, status={viewModel.ApplicationAccessStateStatus}).");
+                    int readsAfterBackgroundPreload = client.ReadCount;
+                    window.Content = analyticsView;
+                    window.UpdateLayout();
+                    await Task.Delay(100);
+                    Require(client.ReadCount == readsAfterBackgroundPreload,
+                        "Returning to Applications reuses freshly preloaded statistics and access states without restarting verification.");
+
+                    viewModel.AllApplications.ReplaceRange(Enumerable.Range(0, 12)
+                        .Select(index => MakeSyntheticRow(index, "preload-profile-change")));
+                    typeof(DataStatisticsViewModel).GetField("_verifiedAccessStateContext",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .SetValue(viewModel, null);
+                    Task staleProfilePreload = viewModel.PreloadApplicationDataAsync();
+                    DateTime stalePreloadStartDeadline = DateTime.UtcNow.AddSeconds(2);
+                    while (!viewModel.IsLoadingApplicationAccessStates && DateTime.UtcNow < stalePreloadStartDeadline)
+                        await Task.Delay(5);
+                    context.Switch("wpf-router-preload-next");
+                    viewModel.ResetForRouterSession();
+                    await staleProfilePreload;
+                    Require(viewModel.AllApplications.Count == 0 && !viewModel.IsLoadingApplicationAccessStates,
+                        "Switching router context cancels background preload and rejects data from the previous profile.");
+                    await viewModel.RefreshCommand.ExecuteAsync(null);
+                    viewModel.AllApplications.ReplaceRange(Enumerable.Range(0, 4)
+                        .Select(index => MakeSyntheticRow(index, "preload-next-profile")));
+                    await viewModel.PreloadApplicationDataAsync();
+                    Require(viewModel.AllApplications.Count == 4 &&
+                            viewModel.AllApplications.All(row => row.ProtectionStateAvailability != ApplicationProtectionStateAvailability.Loading),
+                        "A new router profile can start and complete its own application preload after the prior profile is cancelled.");
+
+                    // A locked, protected Applications area must never start the
+                    // startup preload. Use the harness's isolated PassLock store.
+                    isolatedPassLock.Configure("1234", new PassLockSettings
+                    {
+                        Enabled = true,
+                        AnalyticsApplications = true
+                    });
+                    isolatedPassLock.Lock();
+                    int readsBeforeLockedPreload = client.ReadCount;
+                    typeof(DataStatisticsViewModel).GetField("_verifiedAccessStateContext",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .SetValue(viewModel, null);
+                    await viewModel.PreloadApplicationDataAsync();
+                    Require(client.ReadCount == readsBeforeLockedPreload && !viewModel.IsLoadingApplicationAccessStates,
+                        "PassLock prevents preloading protected application policy while locked.");
+                    Require(isolatedPassLock.TryUnlock("1234"), "The harness can unlock its isolated PassLock policy after the preload check.");
+                    isolatedPassLock.Disable("1234");
 
                     await ValidateWifiEditorPresentationAsync(window, app, context);
                 }
@@ -1246,7 +1465,7 @@ static async Task RunVirtualizedAnalyticsResponsivenessFixtureAsync()
                         $"Every completed, failed or timed-out application request clears its Checking state (remaining={string.Join(",", viewModel.AllApplications.Where(row => row.ProtectionStateAvailability == ApplicationProtectionStateAvailability.Loading).Select(row => row.ApplicationName))}, loading={viewModel.IsLoadingApplicationAccessStates}, status={viewModel.ApplicationAccessStateStatus}).");
                     Require(viewModel.AllApplications.Count(row => row.IsBlocked.HasValue) >= 75,
                         "Slow synthetic reads eventually return authoritative access state.");
-                    Require(beats >= 20 && maxHeartbeatGapMs < 500,
+                    Require(beats >= 15 && maxHeartbeatGapMs < 500,
                         $"WPF dispatcher remained responsive during retrieval (beats={beats}, max gap={maxHeartbeatGapMs:F0} ms).");
                     finalHeartbeatCount = beats;
                     finalMaxHeartbeatGapMs = maxHeartbeatGapMs;

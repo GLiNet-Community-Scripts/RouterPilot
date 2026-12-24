@@ -29,15 +29,6 @@ namespace RouterPilot
         {
             base.OnStartup(e);
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            DispatcherUnhandledException += (_, args) =>
-            {
-                StartupDiagnostics.Write($"Unhandled dispatcher exception: {args.Exception.GetType().Name}: {args.Exception.Message}; {args.Exception.StackTrace}");
-            };
-            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
-            {
-                if (args.ExceptionObject is Exception exception)
-                    StartupDiagnostics.Write($"Unhandled application exception: {exception.GetType().Name}: {exception.Message}; {exception.StackTrace}");
-            };
             StartupDiagnostics.Write("Application startup entered.");
 
             try
@@ -569,6 +560,17 @@ namespace RouterPilot
                 catch
                 {
                     // Shutdown must continue even if optional local history cannot be flushed.
+                }
+                try
+                {
+                    // Cancel app-owned Analytics preloading before application
+                    // services begin shutting down; it may be active without an
+                    // Analytics view in the visual tree.
+                    Services.GetRequiredService<DataStatisticsViewModel>().Dispose();
+                }
+                catch
+                {
+                    // Shutdown must continue even if optional Analytics cleanup fails.
                 }
             }
             _trayManager?.Dispose();
